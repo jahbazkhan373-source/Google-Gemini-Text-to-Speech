@@ -3,7 +3,7 @@ name: Build Beta APK
 env:
   # ===== APP SETTINGS - edit only these lines =====
   APP_NAME: "Google Gemini Text to Speech"
-  VERSION_NAME: "1.0"
+  VERSION_NAME: "1.1"
   VERSION_CODE: "1"
   MIN_SDK: "24"
   TARGET_SDK: "36"
