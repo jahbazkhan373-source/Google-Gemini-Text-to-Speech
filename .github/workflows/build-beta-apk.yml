@@ -3,11 +3,11 @@ name: Build Beta APK
 env:
   # ===== APP SETTINGS - edit only these lines =====
   APP_NAME: "Google Gemini Text to Speech"
-  VERSION_NAME: "1.0"
-  VERSION_CODE: "1"
+  VERSION_NAME: "1.2"
+  VERSION_CODE: "2"
   MIN_SDK: "24"
   TARGET_SDK: "36"
-  WHATS_NEW: "First release || Gemini text to speech with 30 voices || Auto update system"
+  WHATS_NEW: "Broadcast mode (2-6 speakers) || Tone & Duration selectors || AI script generation || 50,000 char limit || Smart 1000-1500 chunk split || Delete confirmation in library || Better network error reporting || WhatsApp fallbacks || Bug fixes"
   DEVELOPER: "Jahbaz Hijbani"
   WA_NUMBER: "923041011727"
   CHANNEL_URL: "https://whatsapp.com/channel/0029Vb5y8QCEwEk1OkHev10x"
@@ -84,8 +84,18 @@ jobs:
               id 'com.android.application'
           }
 
-          def envStr = { String k, String d -> System.getenv(k) ?: d }
-          def envInt = { String k, int d -> (System.getenv(k) ?: String.valueOf(d)).toInteger() }
+          // Robust env reader: trims whitespace/newlines that can slip into secrets
+          def envStr = { String k, String d ->
+              String v = System.getenv(k)
+              if (v == null) return d
+              v = v.trim()
+              return v.isEmpty() ? d : v
+          }
+          def envInt = { String k, int d ->
+              String v = System.getenv(k)
+              if (v == null || v.trim().isEmpty()) return d
+              try { return v.trim().toInteger() } catch (Exception e) { return d }
+          }
           def targetVer = envInt('TARGET_SDK', 36)
 
           android {
@@ -96,8 +106,8 @@ jobs:
                   applicationId 'com.jahbaz.geminitts'
                   minSdk envInt('MIN_SDK', 24)
                   targetSdk targetVer
-                  versionCode envInt('VERSION_CODE', 1)
-                  versionName envStr('VERSION_NAME', '1.0')
+                  versionCode envInt('VERSION_CODE', 2)
+                  versionName envStr('VERSION_NAME', '1.2')
                   resValue 'string', 'app_name', envStr('APP_NAME', 'Gemini TTS')
 
                   // Secrets come from GitHub at build time (never written in code)
@@ -141,14 +151,12 @@ jobs:
                   checkReleaseBuilds false
                   abortOnError false
               }
-              // No native code and no ABI splits: one universal APK for 32-bit and 64-bit phones
           }
 
           dependencies {
               implementation 'androidx.core:core:1.15.0'
           }
           APPGRADLE_EOF
-
 
       - name: Create manifest and resources
         run: |
@@ -228,7 +236,6 @@ jobs:
           </vector>
           ICON_EOF
 
-
       - name: Create AppConfig
         run: |
           cat > app/src/main/java/com/jahbaz/geminitts/AppConfig.java <<CONFIG_EOF
@@ -245,7 +252,6 @@ jobs:
           }
           CONFIG_EOF
 
-
       - name: Create MainActivity (full app code)
         run: |
           cat > app/src/main/java/com/jahbaz/geminitts/MainActivity.java <<'JAVA_SRC_EOF'
@@ -256,9 +262,11 @@ jobs:
           import android.app.AlertDialog;
           import android.app.Dialog;
           import android.content.ContentValues;
+          import android.content.DialogInterface;
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
           import android.graphics.Color;
           import android.graphics.Typeface;
           import android.media.MediaPlayer;
@@ -307,9 +315,11 @@ jobs:
           import java.io.InputStream;
           import java.io.OutputStream;
           import java.io.RandomAccessFile;
+          import java.net.ConnectException;
           import java.net.HttpURLConnection;
+          import java.net.SocketTimeoutException;
           import java.net.URL;
-          import java.net.URLEncoder;
+          import java.net.UnknownHostException;
           import java.nio.ByteBuffer;
           import java.nio.ByteOrder;
           import java.nio.charset.StandardCharsets;
@@ -325,23 +335,82 @@ jobs:
           public class MainActivity extends Activity {
 
               // ------------------------------------------------------------------
-              // Constants
+              // Voices (documented Gemini TTS voices; gender where known)
               // ------------------------------------------------------------------
-              private static final String[] ALL_VOICES = {
-                      "Puck", "Kore", "Charon", "Zephyr", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe",
-                      "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi",
-                      "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Capella", "Rigel",
+              private static final String[] VOICE_NAMES = {
+                      "Puck", "Kore", "Charon", "Zephyr", "Fenrir", "Leda", "Orus", "Aoede",
+                      "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba",
+                      "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar",
+                      "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Capella", "Rigel",
                       "Sirius", "Vega", "Altair", "Polaris"
               };
-              private static final String[] TTS_MODELS = {"gemini-2.5-flash-preview-tts", "gemini-3.1-flash-tts-preview"};
-              private static final int MAX_TOTAL_CHARS = 25000;
-              private static final int MIN_CHUNK_SIZE = 1500;
-              private static final int MAX_CHUNK_SIZE = 2000;
-              private static final int DELAY_BETWEEN_CHUNKS = 500;
+              // Display label per voice (Name — Gender). "Unspecified" where not documented.
+              private static final String[] VOICE_LABELS = {
+                      "Puck (M)", "Kore (F)", "Charon (M)", "Zephyr (F)", "Fenrir (M)", "Leda (F)",
+                      "Orus (M)", "Aoede (F)", "Callirrhoe (F)", "Autonoe (F)", "Enceladus (M)",
+                      "Iapetus (M)", "Umbriel (M)", "Algieba (M)", "Despina (F)", "Erinome (F)",
+                      "Algenib (M)", "Rasalgethi (M)", "Laomedeia (F)", "Achernar (F)",
+                      "Alnilam (M)", "Schedar (M)", "Gacrux (F)", "Pulcherrima (F)",
+                      "Capella (F)", "Rigel (M)", "Sirius (M)", "Vega (F)", "Altair (M)", "Polaris (F)"
+              };
+
+              private static final String[] TTS_MODELS = {
+                      "gemini-2.5-flash-preview-tts",
+                      "gemini-2.5-pro-preview-tts"
+              };
+              private static final String TEXT_MODEL = "gemini-2.0-flash";
+
+              private static final int MAX_TOTAL_CHARS = 50000;
+              private static final int MIN_CHUNK_SIZE = 1000;
+              private static final int MAX_CHUNK_SIZE = 1500;
+              private static final int DELAY_BETWEEN_CHUNKS = 400;
               private static final int KEY_COUNT = 10;
+              private static final int MAX_SPEAKERS = 6;
               private static final String PREFS_NAME = "Google_Gemini_TTS_Prefs";
               private static final String UPDATE_FILE = "GeminiTTS_update.apk";
               private static final int REQ_STORAGE = 101;
+
+              // Tones
+              private static final String[] TONES = {
+                      "Default / Normal",
+                      "Podcast Tone", "Friendly & Casual", "Educational", "Serious & Professional",
+                      "Funny & Light", "Debate (different opinions)", "Interview", "Storytelling",
+                      "Morning Show / Friendly Chat", "Podcast Host (Conversational)",
+                      "Storytelling (Rich & Expressive)", "Story & Discussion",
+                      "Funny Jokes / Comedy (Punchy)", "Comedy Banter (Friends Jokes)",
+                      "Comedy / Lighthearted",
+                      "Islamic: Tilawat (Quranic Slow & Melodic)", "Islamic: Hadees (Calm Scholar & Tarjuma)",
+                      "Islamic: Dua (Humble, Soft & Emotional)", "Islamic: Naat / Kalam (Sweet & Rhythmic)",
+                      "Islamic: Waqia / Bayan (Deep & Reverent)", "Islamic / Spiritual Reflection",
+                      "Motivational Speech / Khutba", "Motivational / Inspiring",
+                      "Kids Storyteller (Warm & Playful)", "Kids / Cartoon Fun",
+                      "Cartoon: Thin & Squeaky (Patli Aawaz)", "Cartoon: Thick & Goofy (Moti Aawaz)",
+                      "Bedtime / Calm Sleep (Soothing)", "Poetry / Shayari (Deep & Rhythmic)",
+                      "Dramatic Monologue (Theatrical)", "Horror / Scary / Suspense",
+                      "Thriller / Mystery (Tense)", "Sad / Emotional (Heartfelt)",
+                      "Romantic / Soft (Gentle)", "Happy / Joyful (Energetic)",
+                      "Angry / Aggressive (Forceful)", "Whispering / Secretive (ASMR Soft)",
+                      "Sarcastic / Roast / Irony (Dry Wit)",
+                      "News Anchor / Breaking News (Formal & Crisp)",
+                      "Documentary / Deep Dive (Informative)", "Educational Q&A / Informative",
+                      "Debate / Heated Discussion", "Interview / Talk Show",
+                      "Late Night Talk (Warm & Chill)", "Dynamic Human (Natural Emotion)",
+                      "Natural", "Warm & Friendly", "News Anchor", "Storyteller",
+                      "Audiobook Narrator", "Documentary", "Calm & Slow", "Fast & Energetic",
+                      "Cheerful", "Excited", "Serious & Formal", "Sad & Emotional", "Whisper",
+                      "Teacher / Explainer", "Kids Story", "Poetry Recitation",
+                      "Motivational Speaker", "Radio Host", "Religious & Respectful",
+                      "Advertisement", "Customer Support", "Meditation & Relaxing", "Spooky",
+                      "Custom"
+              };
+
+              private static final String[] DURATIONS = {
+                      "2 minutes", "5 minutes", "10 minutes", "15 minutes", "30 minutes",
+                      "1 hour", "Unlimited"
+              };
+              private static final int[] DURATION_MINUTES = {2, 5, 10, 15, 30, 60, -1};
+              // ~750 chars per minute of speech (rough estimate)
+              private static final int CHARS_PER_MINUTE = 750;
 
               private static final int BLUE = Color.parseColor("#2196F3");
               private static final int GREEN = Color.parseColor("#4CAF50");
@@ -361,6 +430,7 @@ jobs:
               private final Handler uiHandler = new Handler(Looper.getMainLooper());
               private SharedPreferences prefs;
 
+              // Single-voice
               private String selectedVoice = "Puck";
               private String selectedModel = TTS_MODELS[0];
               private String userFileName = "";
@@ -368,17 +438,32 @@ jobs:
               private final String[] apiKeys = new String[KEY_COUNT];
               private int currentKeyIndex = 0;
 
+              // Tone/Duration
+              private String selectedTone = "Default / Normal";
+              private String customTone = "";
+              private int durationIndex = 1;
+
+              // Broadcast
+              private boolean broadcastMode = false;
+              private int speakerCount = 2;
+              private final String[] speakerNames = {"Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 5", "Speaker 6"};
+              private final String[] speakerVoices = {"Puck", "Kore", "Charon", "Zephyr", "Fenrir", "Leda"};
+              private String generatedScript = "";
+
+              // Output
               private String generatedAudioPath = null;
               private String generatedBaseName = null;
               private MediaPlayer mainPlayer = null;
               private boolean isMainPlaying = false;
 
+              // Concurrency
               private volatile boolean cancellationRequested = false;
               private volatile boolean isGenerating = false;
               private volatile HttpURLConnection activeConn = null;
               private Runnable pendingAfterPermission = null;
 
-              // Main screen views
+              // UI refs
+              private LinearLayout contentContainer;
               private EditText textInput;
               private TextView charCountText;
               private TextView statusText;
@@ -387,6 +472,9 @@ jobs:
               private Button stopBtn;
               private LinearLayout resultLayout;
 
+              // ------------------------------------------------------------------
+              // Small holders
+              // ------------------------------------------------------------------
               private static class HttpResp {
                   int code;
                   String body = "";
@@ -406,7 +494,6 @@ jobs:
                   prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
                   loadSettings();
                   buildMainUi();
-                  // Auto update check when the app opens (silent: dialog only if a new version exists)
                   uiHandler.postDelayed(new Runnable() {
                       @Override
                       public void run() {
@@ -442,31 +529,23 @@ jobs:
               }
 
               // ------------------------------------------------------------------
-              // Small UI helpers
+              // UI helpers
               // ------------------------------------------------------------------
-              private int dp(int v) {
-                  return Math.round(v * getResources().getDisplayMetrics().density);
-              }
+              private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
               private void toast(final String msg) {
                   runOnUiThread(new Runnable() {
-                      @Override
-                      public void run() {
-                          Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
-                      }
+                      @Override public void run() { Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show(); }
                   });
               }
 
               private void speak(String text) {
-                  try {
-                      getWindow().getDecorView().announceForAccessibility(text);
-                  } catch (Exception ignored) { }
+                  try { getWindow().getDecorView().announceForAccessibility(text); } catch (Exception ignored) { }
               }
 
               private void setKeepAwake(final boolean keep) {
                   runOnUiThread(new Runnable() {
-                      @Override
-                      public void run() {
+                      @Override public void run() {
                           if (keep) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                           else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                       }
@@ -478,6 +557,7 @@ jobs:
                   b.setText(text);
                   b.setBackgroundColor(bg);
                   b.setTextColor(Color.WHITE);
+                  b.setAllCaps(false);
                   return b;
               }
 
@@ -515,7 +595,6 @@ jobs:
                   return l;
               }
 
-              /** match width, wrap height, top margin in dp */
               private LinearLayout.LayoutParams mw(int topDp) {
                   LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -523,7 +602,6 @@ jobs:
                   return p;
               }
 
-              /** weighted child (width 0) with left/right margin in dp */
               private LinearLayout.LayoutParams wt(float weight, int leftDp, int rightDp) {
                   LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
                   p.leftMargin = dp(leftDp);
@@ -572,11 +650,7 @@ jobs:
                   l.addView(ok);
                   final Dialog d = customDialog(l, true);
                   ok.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          d.dismiss();
-                          if (parent != null) parent.dismiss();
-                      }
+                      @Override public void onClick(View v) { d.dismiss(); if (parent != null) parent.dismiss(); }
                   });
                   showDlg(d);
               }
@@ -584,17 +658,14 @@ jobs:
               private void showErrorDialog(String msg) {
                   LinearLayout l = vbox(24);
                   l.setGravity(Gravity.CENTER);
-                  TextView t = makeText("Error: " + msg, 16, RED, false, Gravity.CENTER);
+                  TextView t = makeText("Error: " + msg, 15, RED, false, Gravity.CENTER);
                   t.setPadding(0, 0, 0, dp(16));
                   l.addView(t);
                   Button close = makeBtn("CLOSE", GREY);
                   l.addView(close);
                   final Dialog d = customDialog(l, true);
                   close.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          d.dismiss();
-                      }
+                      @Override public void onClick(View v) { d.dismiss(); }
                   });
                   showDlg(d);
               }
@@ -620,17 +691,42 @@ jobs:
                   for (int i = 0; i < KEY_COUNT; i++) e.putString("apikey_" + (i + 1), apiKeys[i]);
                   e.putString("filename", userFileName);
                   e.putInt("fileCounter", fileCounter);
+                  e.putString("tone", selectedTone);
+                  e.putString("customTone", customTone);
+                  e.putInt("durationIndex", durationIndex);
+                  e.putBoolean("broadcastMode", broadcastMode);
+                  e.putInt("speakerCount", speakerCount);
+                  for (int i = 0; i < MAX_SPEAKERS; i++) {
+                      e.putString("spkName_" + i, speakerNames[i]);
+                      e.putString("spkVoice_" + i, speakerVoices[i]);
+                  }
+                  e.putString("generatedScript", generatedScript);
                   e.apply();
               }
 
               private void loadSettings() {
                   selectedVoice = prefs.getString("voice", "Puck");
-                  if (!Arrays.asList(ALL_VOICES).contains(selectedVoice)) selectedVoice = "Puck";
+                  if (!Arrays.asList(VOICE_NAMES).contains(selectedVoice)) selectedVoice = "Puck";
                   selectedModel = prefs.getString("model", TTS_MODELS[0]);
                   if (!Arrays.asList(TTS_MODELS).contains(selectedModel)) selectedModel = TTS_MODELS[0];
                   for (int i = 0; i < KEY_COUNT; i++) apiKeys[i] = prefs.getString("apikey_" + (i + 1), "");
                   userFileName = prefs.getString("filename", "");
                   fileCounter = prefs.getInt("fileCounter", 0);
+                  selectedTone = prefs.getString("tone", "Default / Normal");
+                  if (!Arrays.asList(TONES).contains(selectedTone)) selectedTone = "Default / Normal";
+                  customTone = prefs.getString("customTone", "");
+                  durationIndex = prefs.getInt("durationIndex", 1);
+                  if (durationIndex < 0 || durationIndex >= DURATIONS.length) durationIndex = 1;
+                  broadcastMode = prefs.getBoolean("broadcastMode", false);
+                  speakerCount = prefs.getInt("speakerCount", 2);
+                  if (speakerCount < 2) speakerCount = 2;
+                  if (speakerCount > MAX_SPEAKERS) speakerCount = MAX_SPEAKERS;
+                  for (int i = 0; i < MAX_SPEAKERS; i++) {
+                      speakerNames[i] = prefs.getString("spkName_" + i, "Speaker " + (i + 1));
+                      speakerVoices[i] = prefs.getString("spkVoice_" + i, VOICE_NAMES[i % VOICE_NAMES.length]);
+                      if (!Arrays.asList(VOICE_NAMES).contains(speakerVoices[i])) speakerVoices[i] = VOICE_NAMES[i % VOICE_NAMES.length];
+                  }
+                  generatedScript = prefs.getString("generatedScript", "");
               }
 
               private String getDefaultFileName() {
@@ -663,22 +759,17 @@ jobs:
                   }
               }
 
-              /** Copies a file to the public Downloads folder (works on every Android version). */
               private void saveToDownloads(final File src, final String name, final String doneMessage) {
                   if (Build.VERSION.SDK_INT < 29
                           && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
                       pendingAfterPermission = new Runnable() {
-                          @Override
-                          public void run() {
-                              saveToDownloads(src, name, doneMessage);
-                          }
+                          @Override public void run() { saveToDownloads(src, name, doneMessage); }
                       };
                       requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
                       return;
                   }
                   executor.execute(new Runnable() {
-                      @Override
-                      public void run() {
+                      @Override public void run() {
                           try {
                               if (Build.VERSION.SDK_INT >= 29) {
                                   ContentValues v = new ContentValues();
@@ -708,7 +799,7 @@ jobs:
               }
 
               // ------------------------------------------------------------------
-              // HTTP helpers
+              // HTTP
               // ------------------------------------------------------------------
               private static String readStream(InputStream is) throws IOException {
                   ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -729,25 +820,44 @@ jobs:
                       c.setConnectTimeout(timeoutMs);
                       c.setReadTimeout(timeoutMs);
                       c.setRequestMethod(method);
-                      c.setRequestProperty("User-Agent", "GeminiTTS-Android");
+                      c.setRequestProperty("User-Agent", "GeminiTTS-Android/" + AppConfig.VERSION_NAME);
                       c.setRequestProperty("Accept", "application/json");
+                      if (urlStr.contains("api.github.com")) {
+                          c.setRequestProperty("Accept", "application/vnd.github+json");
+                          c.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+                      }
                       if (body != null) {
                           c.setDoOutput(true);
                           c.setRequestProperty("Content-Type", contentType);
                           c.setFixedLengthStreamingMode(body.length);
                           OutputStream os = c.getOutputStream();
-                          try {
-                              os.write(body);
-                          } finally {
-                              os.close();
-                          }
+                          try { os.write(body); } finally { os.close(); }
                       }
                       resp.code = c.getResponseCode();
                       InputStream is = resp.code >= 400 ? c.getErrorStream() : c.getInputStream();
                       resp.body = is == null ? "" : readStream(is);
-                  } catch (Exception e) {
+                  } catch (SocketTimeoutException e) {
+                      resp.code = -2;
+                      resp.body = "Request timed out (" + (timeoutMs / 1000) + "s). Check your internet speed.";
+                  } catch (UnknownHostException e) {
+                      resp.code = -3;
+                      resp.body = "Cannot reach server. Check internet / DNS.";
+                  } catch (ConnectException e) {
+                      resp.code = -4;
+                      resp.body = "Connection refused by server.";
+                  } catch (javax.net.ssl.SSLException e) {
+                      resp.code = -5;
+                      resp.body = "Secure connection failed. Check device date/time.";
+                  } catch (IOException e) {
+                      String msg = e.getMessage();
+                      if (msg == null || msg.isEmpty()) msg = e.getClass().getSimpleName();
                       resp.code = -1;
-                      resp.body = e.getMessage() == null ? e.toString() : e.getMessage();
+                      resp.body = "Network error: " + msg;
+                  } catch (Exception e) {
+                      String msg = e.getMessage();
+                      if (msg == null || msg.isEmpty()) msg = e.getClass().getSimpleName();
+                      resp.code = -1;
+                      resp.body = "Error: " + msg;
                   } finally {
                       if (c != null) c.disconnect();
                       if (track) activeConn = null;
@@ -755,8 +865,13 @@ jobs:
                   return resp;
               }
 
+              private static String truncate(String s, int n) {
+                  if (s == null) return "";
+                  return s.length() <= n ? s : s.substring(0, n) + "…";
+              }
+
               // ------------------------------------------------------------------
-              // AUTO UPDATE SYSTEM (GitHub Releases)
+              // Version / update
               // ------------------------------------------------------------------
               private static List<Integer> parseVersion(String v) {
                   List<Integer> parts = new ArrayList<>();
@@ -764,16 +879,11 @@ jobs:
                   String s = v.replaceFirst("^[vV]", "");
                   java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\d+").matcher(s);
                   while (m.find()) {
-                      try {
-                          parts.add(Integer.parseInt(m.group()));
-                      } catch (NumberFormatException e) {
-                          parts.add(0);
-                      }
+                      try { parts.add(Integer.parseInt(m.group())); } catch (NumberFormatException e) { parts.add(0); }
                   }
                   return parts;
               }
 
-              /** true if version a is newer than version b */
               private static boolean isNewer(String a, String b) {
                   List<Integer> pa = parseVersion(a);
                   List<Integer> pb = parseVersion(b);
@@ -786,13 +896,10 @@ jobs:
                   return false;
               }
 
-              private String getCurrentVersion() {
-                  return AppConfig.VERSION_NAME;
-              }
+              private String getCurrentVersion() { return AppConfig.VERSION_NAME; }
 
-              /** silent = true: app start, only show something if an update exists. silent = false: button press. */
               private void checkForUpdate(final boolean silent) {
-                  if (BuildConfig.GITHUB_REPO.isEmpty()) {
+                  if (BuildConfig.GITHUB_REPO == null || BuildConfig.GITHUB_REPO.trim().isEmpty()) {
                       if (!silent) showErrorDialog("Update checking is not configured in this build.");
                       return;
                   }
@@ -800,26 +907,38 @@ jobs:
                   if (!silent) speak("Checking for updates");
 
                   executor.execute(new Runnable() {
-                      @Override
-                      public void run() {
+                      @Override public void run() {
                           final HttpResp r = httpRequest(
                                   "https://api.github.com/repos/" + BuildConfig.GITHUB_REPO + "/releases/latest",
                                   "GET", null, null, 30000, false);
                           runOnUiThread(new Runnable() {
-                              @Override
-                              public void run() {
-                                  if (pd != null) {
-                                      try { pd.dismiss(); } catch (Exception ignored) { }
-                                  }
+                              @Override public void run() {
+                                  if (pd != null) { try { pd.dismiss(); } catch (Exception ignored) { } }
                                   if (isFinishing()) return;
                                   if (r.code != 200) {
-                                      if (!silent) showErrorDialog("Could not check for updates.\nCode: " + r.code);
+                                      if (!silent) {
+                                          String detail;
+                                          if (r.code == 403) {
+                                              detail = "GitHub API access denied (403).\nPossible causes:\n" +
+                                                      "• API rate limit (60/hour for anonymous requests)\n" +
+                                                      "• Repository is private\n" +
+                                                      "• Network blocked GitHub API\n\nTry again later.";
+                                          } else if (r.code == 404) {
+                                              detail = "No release found.\nPublish a release on GitHub first.";
+                                          } else if (r.code < 0) {
+                                              detail = r.body;
+                                          } else {
+                                              detail = "Server responded with HTTP " + r.code + ".\n" + truncate(r.body, 300);
+                                          }
+                                          showErrorDialog(detail);
+                                      }
                                       return;
                                   }
                                   try {
                                       JSONObject data = new JSONObject(r.body);
                                       String newVer = data.optString("tag_name", "");
                                       String apkUrl = null;
+                                      long apkSize = 0;
                                       JSONArray assets = data.optJSONArray("assets");
                                       if (assets != null) {
                                           for (int i = 0; i < assets.length(); i++) {
@@ -828,6 +947,7 @@ jobs:
                                               String name = a.optString("name", "").toLowerCase(Locale.ROOT);
                                               if (name.endsWith(".apk")) {
                                                   apkUrl = a.optString("browser_download_url", "");
+                                                  apkSize = a.optLong("size", 0);
                                                   break;
                                               }
                                           }
@@ -836,13 +956,13 @@ jobs:
                                       if (!newVer.isEmpty() && apkUrl != null && !apkUrl.isEmpty() && isNewer(newVer, current)) {
                                           String log = data.optString("body", "").replace("\r", "");
                                           if (log.trim().isEmpty()) log = "Bug fixes and improvements.";
-                                          showUpdateDialog(current, newVer, log, apkUrl);
+                                          showUpdateDialog(current, newVer, log, apkUrl, apkSize);
                                       } else if (!silent) {
                                           speak("You are using the latest version");
                                           showSuccessDialog(null, "You are using the latest version (" + current + ").");
                                       }
                                   } catch (JSONException e) {
-                                      if (!silent) showErrorDialog("Invalid update information received.");
+                                      if (!silent) showErrorDialog("Invalid response from GitHub.");
                                   }
                               }
                           });
@@ -850,7 +970,8 @@ jobs:
                   });
               }
 
-              private void showUpdateDialog(String currentVer, String newVer, String changelog, final String apkUrl) {
+              private void showUpdateDialog(String currentVer, String newVer, String changelog,
+                                            final String apkUrl, final long apkSize) {
                   ScrollView scroll = new ScrollView(this);
                   LinearLayout l = vbox(20);
                   scroll.addView(l);
@@ -863,8 +984,7 @@ jobs:
                   app.setPadding(0, 0, 0, dp(8));
                   l.addView(app);
 
-                  TextView ver = makeText("Current version: " + currentVer + "\nNew version: " + newVer,
-                          15, Color.DKGRAY, false, Gravity.CENTER);
+                  TextView ver = makeText("Current: " + currentVer + "\nNew: " + newVer, 15, Color.DKGRAY, false, Gravity.CENTER);
                   ver.setPadding(0, 0, 0, dp(10));
                   l.addView(ver);
 
@@ -883,21 +1003,13 @@ jobs:
                   speak("Update available. New version " + newVer);
 
                   update.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          d.dismiss();
-                          downloadAndInstall(apkUrl);
-                      }
+                      @Override public void onClick(View v) { d.dismiss(); downloadAndInstall(apkUrl, apkSize); }
                   });
                   cancel.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          d.dismiss();
-                      }
+                      @Override public void onClick(View v) { d.dismiss(); }
                   });
               }
 
-              /** Android 8+ needs the user to allow "Install unknown apps" for this app once. */
               private boolean ensureInstallPermission() {
                   if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
                       toast("Please allow 'Install unknown apps' for this app, then press Update again");
@@ -912,7 +1024,7 @@ jobs:
                   return true;
               }
 
-              private void downloadAndInstall(final String apkUrl) {
+              private void downloadAndInstall(final String apkUrl, final long expectedSize) {
                   if (!ensureInstallPermission()) return;
 
                   final File target = new File(baseDir(), UPDATE_FILE);
@@ -937,31 +1049,27 @@ jobs:
                   final HttpURLConnection[] connHolder = new HttpURLConnection[1];
 
                   cancel.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
+                      @Override public void onClick(View v) {
                           cancelled.set(true);
                           HttpURLConnection c = connHolder[0];
-                          if (c != null) {
-                              try { c.disconnect(); } catch (Exception ignored) { }
-                          }
+                          if (c != null) { try { c.disconnect(); } catch (Exception ignored) { } }
                           d.dismiss();
                           toast("Update cancelled");
                       }
                   });
 
                   executor.execute(new Runnable() {
-                      @Override
-                      public void run() {
+                      @Override public void run() {
                           HttpURLConnection c = null;
                           try {
                               c = (HttpURLConnection) new URL(apkUrl).openConnection();
                               connHolder[0] = c;
                               c.setConnectTimeout(30000);
                               c.setReadTimeout(60000);
-                              c.setRequestProperty("User-Agent", "GeminiTTS-Android");
+                              c.setRequestProperty("User-Agent", "GeminiTTS-Android/" + AppConfig.VERSION_NAME);
                               int code = c.getResponseCode();
                               if (code != 200) throw new IOException("HTTP " + code);
-                              final long total = c.getContentLength();
+                              final long total = c.getContentLength() > 0 ? c.getContentLength() : expectedSize;
                               InputStream in = c.getInputStream();
                               FileOutputStream out = new FileOutputStream(target);
                               long got = 0;
@@ -978,8 +1086,7 @@ jobs:
                                           if (pct != lastPct) {
                                               lastPct = pct;
                                               runOnUiThread(new Runnable() {
-                                                  @Override
-                                                  public void run() {
+                                                  @Override public void run() {
                                                       bar.setProgress(pct);
                                                       status.setText("Downloading update... " + pct + "%");
                                                   }
@@ -993,8 +1100,7 @@ jobs:
                               }
                               if (total > 0 && target.length() != total) throw new IOException("Incomplete download");
                               runOnUiThread(new Runnable() {
-                                  @Override
-                                  public void run() {
+                                  @Override public void run() {
                                       try { d.dismiss(); } catch (Exception ignored) { }
                                       speak("Download complete. Installing");
                                       installApk(target);
@@ -1003,11 +1109,9 @@ jobs:
                           } catch (final Exception e) {
                               if (cancelled.get()) return;
                               runOnUiThread(new Runnable() {
-                                  @Override
-                                  public void run() {
+                                  @Override public void run() {
                                       try { d.dismiss(); } catch (Exception ignored) { }
-                                      speak("Download failed");
-                                      showErrorDialog("Download failed. Please check your internet and try again.\n" + e.getMessage());
+                                      showErrorDialog("Download failed.\n" + e.getMessage());
                                   }
                               });
                           } finally {
@@ -1025,12 +1129,12 @@ jobs:
                       i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
                       startActivity(i);
                   } catch (Exception e) {
-                      showErrorDialog("Could not open the installer.\n" + e.getMessage());
+                      showErrorDialog("Could not open installer.\n" + e.getMessage());
                   }
               }
 
               // ------------------------------------------------------------------
-              // FEEDBACK
+              // Feedback (Telegram API or proxy)
               // ------------------------------------------------------------------
               private void openFeedbackDialog() {
                   ScrollView scroll = new ScrollView(this);
@@ -1072,32 +1176,32 @@ jobs:
                   showDlg(fb);
 
                   back.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          fb.dismiss();
-                      }
+                      @Override public void onClick(View v) { fb.dismiss(); }
                   });
 
                   send.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
+                      @Override public void onClick(View v) {
                           String name = editName.getText().toString().trim();
                           String wa = editWa.getText().toString().trim();
                           String msg = editMsg.getText().toString().trim();
-                          if (msg.isEmpty()) {
-                              speak("Please enter feedback message");
-                              toast("Please enter feedback message");
-                              return;
+                          if (msg.isEmpty()) { toast("Please enter feedback message"); return; }
+                          if (msg.length() > 5000) { toast("Feedback exceeds 5000 characters"); return; }
+
+                          // Build target URL: prefer FEEDBACK_URL, else direct Telegram API
+                          String url = BuildConfig.FEEDBACK_URL != null ? BuildConfig.FEEDBACK_URL.trim() : "";
+                          boolean directTelegram = false;
+                          if (url.isEmpty()) {
+                              if (BuildConfig.TG_BOT_TOKEN != null && !BuildConfig.TG_BOT_TOKEN.isEmpty()) {
+                                  url = "https://api.telegram.org/bot" + BuildConfig.TG_BOT_TOKEN + "/sendMessage";
+                                  directTelegram = true;
+                              }
+                          } else if (url.contains("api.telegram.org")) {
+                              directTelegram = true;
                           }
-                          if (msg.length() > 5000) {
-                              speak("Feedback exceeds 5000 characters");
-                              toast("Feedback exceeds 5000 characters");
-                              return;
-                          }
-                          if (BuildConfig.TG_BOT_TOKEN.isEmpty() || BuildConfig.TG_CHAT_ID.isEmpty()
-                                  || BuildConfig.FEEDBACK_URL.isEmpty()) {
-                              speak("Feedback is not configured in this build");
-                              showErrorDialog("Feedback is not configured in this build.");
+
+                          if (url.isEmpty() || BuildConfig.TG_CHAT_ID == null || BuildConfig.TG_CHAT_ID.isEmpty()) {
+                              showErrorDialog("Feedback configuration is incomplete.\n" +
+                                      "Set FEEDBACK_URL (or TG_BOT_TOKEN) and TG_CHAT_ID as GitHub secrets and rebuild.");
                               return;
                           }
 
@@ -1112,34 +1216,31 @@ jobs:
                           if (!wa.isEmpty()) full.append("\nWhatsApp: ").append(wa);
                           full.append("\nFeedback: ").append(msg);
 
-                          String post;
+                          // JSON payload works for both Telegram API and typical proxies
+                          JSONObject payload = new JSONObject();
                           try {
-                              post = "bot_token=" + URLEncoder.encode(BuildConfig.TG_BOT_TOKEN, "UTF-8")
-                                      + "&chat_id=" + URLEncoder.encode(BuildConfig.TG_CHAT_ID, "UTF-8")
-                                      + "&text=" + URLEncoder.encode(full.toString(), "UTF-8");
-                          } catch (Exception e) {
-                              pd.dismiss();
-                              showErrorDialog("Could not prepare the message.");
-                              return;
-                          }
-                          final byte[] postBytes = post.getBytes(StandardCharsets.UTF_8);
+                              payload.put("chat_id", BuildConfig.TG_CHAT_ID);
+                              payload.put("text", full.toString());
+                          } catch (JSONException ignored) { }
+
+                          final byte[] postBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                          final String finalUrl = url;
 
                           executor.execute(new Runnable() {
-                              @Override
-                              public void run() {
-                                  final HttpResp r = httpRequest(BuildConfig.FEEDBACK_URL, "POST",
-                                          "application/x-www-form-urlencoded", postBytes, 60000, false);
+                              @Override public void run() {
+                                  final HttpResp r = httpRequest(finalUrl, "POST", "application/json", postBytes, 60000, false);
                                   runOnUiThread(new Runnable() {
-                                      @Override
-                                      public void run() {
+                                      @Override public void run() {
                                           try { pd.dismiss(); } catch (Exception ignored) { }
                                           if (r.code == 200) {
                                               speak("Feedback sent successfully");
                                               editMsg.setText("");
                                               showSuccessDialog(fb, "Feedback sent successfully!");
                                           } else {
-                                              speak("Failed to send.");
-                                              showErrorDialog("Error Code: " + r.code + "\nDetails: " + r.body);
+                                              String details = "Error Code: " + r.code + "\nDetails: " + truncate(r.body, 400);
+                                              if (r.code == 401) details += "\n\nBot token may be invalid.";
+                                              if (r.code == 400) details += "\n\nChat ID may be wrong or bot not in chat.";
+                                              showErrorDialog(details);
                                           }
                                       }
                                   });
@@ -1150,7 +1251,7 @@ jobs:
               }
 
               // ------------------------------------------------------------------
-              // Main (generated audio) player
+              // Main player
               // ------------------------------------------------------------------
               private void releaseMainPlayer() {
                   if (mainPlayer != null) {
@@ -1168,8 +1269,7 @@ jobs:
                       p.setDataSource(path);
                       p.prepare();
                       p.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                          @Override
-                          public void onCompletion(MediaPlayer mp) {
+                          @Override public void onCompletion(MediaPlayer mp) {
                               isMainPlaying = false;
                               if (playBtn != null) playBtn.setText("PLAY");
                           }
@@ -1182,10 +1282,7 @@ jobs:
               }
 
               private void toggleMainPlayPause() {
-                  if (mainPlayer == null) {
-                      toast("No audio loaded");
-                      return;
-                  }
+                  if (mainPlayer == null) { toast("No audio loaded"); return; }
                   try {
                       if (isMainPlaying) {
                           mainPlayer.pause();
@@ -1196,13 +1293,11 @@ jobs:
                           isMainPlaying = true;
                           playBtn.setText("PAUSE");
                       }
-                  } catch (Exception e) {
-                      toast("Cannot play audio");
-                  }
+                  } catch (Exception e) { toast("Cannot play audio"); }
               }
 
               // ------------------------------------------------------------------
-              // Audio / TTS engine
+              // WAV / audio helpers
               // ------------------------------------------------------------------
               private static byte[] wavHeader(int dataLen) {
                   int sampleRate = 24000, channels = 1, bits = 16;
@@ -1225,6 +1320,28 @@ jobs:
                   return b.array();
               }
 
+              private static String formatTime(int ms) {
+                  int ts = ms / 1000;
+                  return String.format(Locale.US, "%02d:%02d", ts / 60, ts % 60);
+              }
+
+              private String measureDuration(File audioFile) {
+                  if (audioFile == null || !audioFile.exists()) return "";
+                  try {
+                      MediaPlayer p = new MediaPlayer();
+                      p.setDataSource(audioFile.getAbsolutePath());
+                      p.prepare();
+                      int ms = p.getDuration();
+                      p.release();
+                      return formatTime(ms);
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              // ------------------------------------------------------------------
+              // API key rotation
+              // ------------------------------------------------------------------
               private synchronized String getWorkingApiKey() {
                   for (int i = 0; i < KEY_COUNT; i++) {
                       int idx = (currentKeyIndex + i) % KEY_COUNT;
@@ -1241,67 +1358,220 @@ jobs:
                   currentKeyIndex = (currentKeyIndex + 1) % KEY_COUNT;
               }
 
-              /** Emotion tags + SSML. */
-              private static String applySSML(String dialogue) {
+              // ------------------------------------------------------------------
+              // Tone → style instruction (natural language prompt for Gemini TTS)
+              // ------------------------------------------------------------------
+              private String toneInstruction() {
+                  String t = selectedTone;
+                  if (t == null || t.equals("Default / Normal") || t.isEmpty()) return "";
+                  switch (t) {
+                      case "Custom": return customTone == null ? "" : customTone.trim();
+                      case "Podcast Tone": return "Speak like a podcast host";
+                      case "Friendly & Casual": return "Speak in a friendly, casual tone";
+                      case "Educational": return "Speak clearly and educationally";
+                      case "Serious & Professional": return "Speak seriously and professionally";
+                      case "Funny & Light": return "Speak in a funny, lighthearted way";
+                      case "Debate (different opinions)": return "Speak with energetic debate passion";
+                      case "Interview": return "Speak as in a formal interview";
+                      case "Storytelling": return "Speak as a storyteller";
+                      case "Morning Show / Friendly Chat": return "Speak like a warm morning radio show host";
+                      case "Podcast Host (Conversational)": return "Speak conversationally, like a podcast host";
+                      case "Storytelling (Rich & Expressive)": return "Speak as an expressive storyteller";
+                      case "Story & Discussion": return "Speak storytelling then discuss";
+                      case "Funny Jokes / Comedy (Punchy)": return "Speak punchy funny jokes";
+                      case "Comedy Banter (Friends Jokes)": return "Speak comedic banter between friends";
+                      case "Comedy / Lighthearted": return "Speak comedy and lighthearted";
+                      case "Islamic: Tilawat (Quranic Slow & Melodic)": return "Recite in a slow melodic quranic tone";
+                      case "Islamic: Hadees (Calm Scholar & Tarjuma)": return "Speak as a calm Islamic scholar explaining hadees";
+                      case "Islamic: Dua (Humble, Soft & Emotional)": return "Speak humbly soft and emotional as a dua";
+                      case "Islamic: Naat / Kalam (Sweet & Rhythmic)": return "Recite naat sweetly and rhythmically";
+                      case "Islamic: Waqia / Bayan (Deep & Reverent)": return "Speak a deep reverent Islamic bayan";
+                      case "Islamic / Spiritual Reflection": return "Speak as a spiritual reflection";
+                      case "Motivational Speech / Khutba": return "Speak as a powerful motivational speech";
+                      case "Motivational / Inspiring": return "Speak inspiring and motivational";
+                      case "Kids Storyteller (Warm & Playful)": return "Speak as a warm playful kids storyteller";
+                      case "Kids / Cartoon Fun": return "Speak cartoonish and fun for kids";
+                      case "Cartoon: Thin & Squeaky (Patli Aawaz)": return "Speak with a thin squeaky cartoon voice";
+                      case "Cartoon: Thick & Goofy (Moti Aawaz)": return "Speak with a thick goofy cartoon voice";
+                      case "Bedtime / Calm Sleep (Soothing)": return "Speak softly soothing for bedtime";
+                      case "Poetry / Shayari (Deep & Rhythmic)": return "Recite poetry deeply and rhythmically";
+                      case "Dramatic Monologue (Theatrical)": return "Speak as a dramatic theatrical monologue";
+                      case "Horror / Scary / Suspense": return "Speak spooky scary and suspenseful";
+                      case "Thriller / Mystery (Tense)": return "Speak tense mysterious thriller";
+                      case "Sad / Emotional (Heartfelt)": return "Speak sadly and emotionally heartfelt";
+                      case "Romantic / Soft (Gentle)": return "Speak softly and romantically";
+                      case "Happy / Joyful (Energetic)": return "Speak happily and energetically";
+                      case "Angry / Aggressive (Forceful)": return "Speak angrily and forcefully";
+                      case "Whispering / Secretive (ASMR Soft)": return "Whisper softly as ASMR";
+                      case "Sarcastic / Roast / Irony (Dry Wit)": return "Speak sarcastically with dry wit";
+                      case "News Anchor / Breaking News (Formal & Crisp)": return "Speak as a formal crisp news anchor";
+                      case "Documentary / Deep Dive (Informative)": return "Speak as a documentary narrator";
+                      case "Educational Q&A / Informative": return "Speak in an educational informative tone";
+                      case "Debate / Heated Discussion": return "Speak in a heated debate";
+                      case "Interview / Talk Show": return "Speak in a talk show interview";
+                      case "Late Night Talk (Warm & Chill)": return "Speak warm late-night talk show";
+                      case "Dynamic Human (Natural Emotion)": return "Speak with natural human emotion";
+                      case "Natural": return "Speak naturally";
+                      case "Warm & Friendly": return "Speak warmly and friendly";
+                      case "News Anchor": return "Speak as a news anchor";
+                      case "Storyteller": return "Speak as a storyteller";
+                      case "Audiobook Narrator": return "Speak as an audiobook narrator";
+                      case "Documentary": return "Speak as a documentary narrator";
+                      case "Calm & Slow": return "Speak calmly and slowly";
+                      case "Fast & Energetic": return "Speak fast and energetically";
+                      case "Cheerful": return "Speak cheerfully";
+                      case "Excited": return "Speak excitedly";
+                      case "Serious & Formal": return "Speak seriously and formally";
+                      case "Sad & Emotional": return "Speak sadly and emotionally";
+                      case "Whisper": return "Whisper";
+                      case "Teacher / Explainer": return "Speak as a teacher explaining";
+                      case "Kids Story": return "Speak as a kids story";
+                      case "Poetry Recitation": return "Recite poetry";
+                      case "Motivational Speaker": return "Speak as a motivational speaker";
+                      case "Radio Host": return "Speak as a radio host";
+                      case "Religious & Respectful": return "Speak with religious respect";
+                      case "Advertisement": return "Speak like an advertisement";
+                      case "Customer Support": return "Speak in a customer support tone";
+                      case "Meditation & Relaxing": return "Speak calmly for meditation";
+                      case "Spooky": return "Speak spooky";
+                      default: return "";
+                  }
+              }
+
+              /** Applies emotion tags + tone instruction + SSML prosody. */
+              private String applySSML(String dialogue) {
                   String open = "";
                   String close = "";
                   String low = dialogue.toLowerCase(Locale.ROOT);
                   if (low.contains("[laughing]") || dialogue.contains("[ہنستے ہوئے]")
                           || dialogue.contains("[خوشی سے]") || low.contains("[happy]")) {
-                      open = "<prosody rate=\"fast\" pitch=\"high\">";
-                      close = "</prosody>";
+                      open = "<prosody rate=\"fast\" pitch=\"high\">"; close = "</prosody>";
                   } else if (low.contains("[sad]") || dialogue.contains("[روتے ہوئے]") || dialogue.contains("[اداس]")) {
-                      open = "<prosody rate=\"slow\" pitch=\"low\">";
-                      close = "</prosody>";
+                      open = "<prosody rate=\"slow\" pitch=\"low\">"; close = "</prosody>";
                   } else if (low.contains("[angry]") || dialogue.contains("[غصے سے]")) {
-                      open = "<prosody rate=\"fast\" pitch=\"high\">";
-                      close = "</prosody>";
+                      open = "<prosody rate=\"fast\" pitch=\"high\">"; close = "</prosody>";
                   } else if (low.contains("[serious]") || dialogue.contains("[سنجیدہ]")) {
-                      open = "<prosody rate=\"slow\" pitch=\"medium\">";
-                      close = "</prosody>";
+                      open = "<prosody rate=\"slow\" pitch=\"medium\">"; close = "</prosody>";
                   }
-                  // pause tags first, otherwise the generic tag remover would delete them
                   String cleaned = dialogue.replaceAll("\\[pause:([^\\]]*)\\]", "<break time=\"$1\"/>");
                   cleaned = cleaned.replaceAll("\\[[^\\]]+\\]", "");
                   cleaned = cleaned.replaceAll("(?s)\\*(.*?)\\*", "<emphasis level=\"strong\">$1</emphasis>");
                   boolean hasTags = !open.isEmpty() || cleaned.contains("<break") || cleaned.contains("<emphasis");
-                  if (hasTags) return "<speak>" + open + cleaned + close + "</speak>";
-                  return cleaned;
+
+                  String prefix = toneInstruction();
+                  String body = hasTags ? "<speak>" + open + cleaned + close + "</speak>" : cleaned;
+                  if (!prefix.isEmpty()) body = prefix + ": " + body;
+                  return body;
               }
 
+              // ------------------------------------------------------------------
+              // Chunking
+              // ------------------------------------------------------------------
               private static List<String> splitTextIntoSmartChunks(String text) {
                   List<String> chunks = new ArrayList<>();
                   if (text == null || text.isEmpty()) return chunks;
                   text = text.replace("\r", "").replaceAll("[\\x00-\\x08\\x0B-\\x1F\\x7F]", "");
                   if (text.length() > MAX_TOTAL_CHARS) text = text.substring(0, MAX_TOTAL_CHARS);
+
                   int i = 0;
                   int len = text.length();
                   while (i < len) {
-                      if (len - i <= MAX_CHUNK_SIZE) {
+                      int remaining = len - i;
+                      if (remaining <= MAX_CHUNK_SIZE) {
                           chunks.add(text.substring(i));
                           break;
                       }
-                      String area = text.substring(i, i + MAX_CHUNK_SIZE + 1);
-                      int lastBreak = -1;
-                      for (int k = area.length() - 1; k >= 0; k--) {
-                          char ch = area.charAt(k);
-                          if (ch == '.' || ch == '!' || ch == '?' || ch == '\n') {
-                              lastBreak = k;
-                              break;
-                          }
-                      }
-                      int endExclusive;
-                      if (lastBreak >= 0 && (lastBreak + 1) > (MIN_CHUNK_SIZE / 2)) {
-                          endExclusive = i + lastBreak + 1;
-                      } else {
-                          endExclusive = i + MAX_CHUNK_SIZE + 1;
-                      }
-                      chunks.add(text.substring(i, endExclusive));
-                      i = endExclusive;
+                      String area = text.substring(i, i + MAX_CHUNK_SIZE);
+                      int breakPos = findBreakPosition(area);
+                      if (breakPos <= 0) breakPos = MAX_CHUNK_SIZE;
+                      if (breakPos > area.length()) breakPos = area.length();
+                      chunks.add(text.substring(i, i + breakPos));
+                      i += breakPos;
                   }
                   return chunks;
               }
 
+              private static int findBreakPosition(String area) {
+                  int len = area.length();
+                  if (len <= MIN_CHUNK_SIZE) return len;
+                  int p = area.lastIndexOf("\n\n");
+                  if (p >= MIN_CHUNK_SIZE) return p + 2;
+                  p = area.lastIndexOf("\n");
+                  if (p >= MIN_CHUNK_SIZE) return p + 1;
+                  for (int k = len - 1; k >= MIN_CHUNK_SIZE; k--) {
+                      char c = area.charAt(k);
+                      if (c == '.' || c == '!' || c == '?' || c == ';' || c == '۔' || c == '؟') return k + 1;
+                  }
+                  p = area.lastIndexOf(' ');
+                  if (p >= MIN_CHUNK_SIZE) return p + 1;
+                  return len;
+              }
+
+              /** Splits broadcast text so we never break inside a speaker turn; keeps labels. */
+              private static List<String> splitBroadcastChunks(String text, String[] names, int count) {
+                  List<String> chunks = new ArrayList<>();
+                  if (text == null) return chunks;
+                  text = text.replace("\r", "");
+                  if (text.length() > MAX_TOTAL_CHARS) text = text.substring(0, MAX_TOTAL_CHARS);
+
+                  // Detect speaker turns by "SpeakerN:" or custom name
+                  StringBuilder labelRegex = new StringBuilder("^\\s*(");
+                  for (int i = 0; i < count; i++) {
+                      String n = names[i];
+                      if (n == null || n.trim().isEmpty()) n = "Speaker " + (i + 1);
+                      if (i > 0) labelRegex.append("|");
+                      labelRegex.append(java.util.regex.Pattern.quote(n.trim()));
+                  }
+                  labelRegex.append(")\\s*[:：]");
+                  java.util.regex.Pattern lp = java.util.regex.Pattern.compile(labelRegex.toString());
+
+                  String[] lines = text.split("\n", -1);
+                  List<String> turns = new ArrayList<>();
+                  StringBuilder cur = new StringBuilder();
+                  for (String line : lines) {
+                      if (lp.matcher(line).find() && cur.length() > 0) {
+                          turns.add(cur.toString());
+                          cur = new StringBuilder(line);
+                      } else {
+                          if (cur.length() > 0) cur.append("\n");
+                          cur.append(line);
+                      }
+                  }
+                  if (cur.length() > 0) turns.add(cur.toString());
+
+                  StringBuilder chunk = new StringBuilder();
+                  for (String turn : turns) {
+                      if (turn.length() > MAX_CHUNK_SIZE) {
+                          if (chunk.length() > 0) { chunks.add(chunk.toString()); chunk = new StringBuilder(); }
+                          // Split the long turn but preserve its first line label
+                          String firstLine = "";
+                          String rest = turn;
+                          int nl = turn.indexOf('\n');
+                          if (nl > 0 && lp.matcher(turn.substring(0, nl)).find()) {
+                              firstLine = turn.substring(0, nl + 1);
+                              rest = turn.substring(nl + 1);
+                          }
+                          List<String> sub = splitTextIntoSmartChunks(rest);
+                          boolean firstDone = false;
+                          for (String s : sub) {
+                              if (!firstDone && !firstLine.isEmpty()) { chunks.add(firstLine + s); firstDone = true; }
+                              else chunks.add(s);
+                          }
+                      } else if (chunk.length() > 0 && chunk.length() + turn.length() + 1 > MAX_CHUNK_SIZE) {
+                          chunks.add(chunk.toString());
+                          chunk = new StringBuilder(turn);
+                      } else {
+                          if (chunk.length() > 0) chunk.append("\n");
+                          chunk.append(turn);
+                      }
+                  }
+                  if (chunk.length() > 0) chunks.add(chunk.toString());
+                  return chunks;
+              }
+
+              // ------------------------------------------------------------------
+              // TTS request builders
+              // ------------------------------------------------------------------
               private static String ttsBody(String text, String voice) {
                   try {
                       JSONObject part = new JSONObject().put("text", text);
@@ -1316,9 +1586,29 @@ jobs:
                               .put("contents", new JSONArray().put(contents))
                               .put("generationConfig", gen)
                               .toString();
-                  } catch (JSONException e) {
-                      return "{}";
-                  }
+                  } catch (JSONException e) { return "{}"; }
+              }
+
+              private static String multiSpeakerBody(String text, int count, String[] voices) {
+                  try {
+                      JSONObject part = new JSONObject().put("text", text);
+                      JSONObject contents = new JSONObject().put("parts", new JSONArray().put(part));
+                      JSONArray spks = new JSONArray();
+                      for (int i = 0; i < count; i++) {
+                          JSONObject vc = new JSONObject().put("prebuiltVoiceConfig",
+                                  new JSONObject().put("voiceName", voices[i]));
+                          spks.put(new JSONObject().put("speaker", "Speaker" + (i + 1)).put("voiceConfig", vc));
+                      }
+                      JSONObject multi = new JSONObject().put("speakerVoiceConfigs", spks);
+                      JSONObject speech = new JSONObject().put("multiSpeakerVoiceConfig", multi);
+                      JSONObject gen = new JSONObject()
+                              .put("responseModalities", new JSONArray().put("AUDIO"))
+                              .put("speechConfig", speech);
+                      return new JSONObject()
+                              .put("contents", new JSONArray().put(contents))
+                              .put("generationConfig", gen)
+                              .toString();
+                  } catch (JSONException e) { return "{}"; }
               }
 
               private static byte[] extractAudio(String json) {
@@ -1345,37 +1635,27 @@ jobs:
                   return null;
               }
 
-              private static TtsResult ttsOk(byte[] audio) {
-                  TtsResult r = new TtsResult();
-                  r.audio = audio;
-                  return r;
-              }
+              private static TtsResult ttsOk(byte[] audio) { TtsResult r = new TtsResult(); r.audio = audio; return r; }
+              private static TtsResult ttsFail(String error) { TtsResult r = new TtsResult(); r.error = error; return r; }
 
-              private static TtsResult ttsFail(String error) {
-                  TtsResult r = new TtsResult();
-                  r.error = error;
-                  return r;
-              }
-
-              /** Runs on a background thread. Tries the selected model first, then the other one. */
-              private TtsResult requestTts(String text, String voice) {
+              /** Runs on background thread. Limited retries on network errors; falls back to alternate model. */
+              private TtsResult requestTtsGeneric(final byte[] bodyBytes) {
                   List<String> models = new ArrayList<>();
                   models.add(selectedModel);
                   for (String m : TTS_MODELS) if (!m.equals(selectedModel)) models.add(m);
 
                   String lastError = "All models failed";
-                  byte[] body = ttsBody(text, voice).getBytes(StandardCharsets.UTF_8);
-
                   for (String model : models) {
-                      int retry = 0;
+                      int quotaRetry = 0;
+                      int netRetry = 0;
                       while (true) {
                           if (cancellationRequested) return ttsFail("Cancelled");
                           String key = getWorkingApiKey();
-                          if (key == null) return ttsFail("No API Keys found");
+                          if (key == null) return ttsFail("No API keys configured. Please add a key from API KEYS.");
 
                           String url = "https://generativelanguage.googleapis.com/v1beta/models/" + model
                                   + ":generateContent?key=" + key;
-                          HttpResp r = httpRequest(url, "POST", "application/json", body, 300000, true);
+                          HttpResp r = httpRequest(url, "POST", "application/json", bodyBytes, 300000, true);
                           if (cancellationRequested) return ttsFail("Cancelled");
 
                           if (r.code == 200) {
@@ -1383,21 +1663,31 @@ jobs:
                               if (audio != null) return ttsOk(audio);
                               lastError = "No audio returned by " + model;
                               break;
-                          } else if (r.code == 429 || r.code == 403 || r.code == 500) {
-                              if (retry < 10) {
-                                  rotateKey();
-                                  retry++;
-                                  try {
-                                      Thread.sleep(1000);
-                                  } catch (InterruptedException e) {
-                                      return ttsFail("Cancelled");
-                                  }
+                          } else if (r.code < 0) {
+                              // Network error - limited retries
+                              if (netRetry < 2) {
+                                  netRetry++;
+                                  try { Thread.sleep(1500L * netRetry); }
+                                  catch (InterruptedException e) { return ttsFail("Cancelled"); }
                                   continue;
                               }
-                              lastError = "Rate limit exceeded on all keys";
+                              lastError = r.body;
+                              break;
+                          } else if (r.code == 429 || r.code == 403 || r.code == 500 || r.code == 503) {
+                              if (quotaRetry < 10) {
+                                  rotateKey();
+                                  quotaRetry++;
+                                  try { Thread.sleep(800); }
+                                  catch (InterruptedException e) { return ttsFail("Cancelled"); }
+                                  continue;
+                              }
+                              lastError = "Rate limited on all keys (HTTP " + r.code + ")";
+                              break;
+                          } else if (r.code == 404) {
+                              lastError = "Model " + model + " not available for this key.";
                               break;
                           } else {
-                              lastError = "HTTP " + r.code;
+                              lastError = "HTTP " + r.code + ": " + truncate(r.body, 200);
                               break;
                           }
                       }
@@ -1405,31 +1695,45 @@ jobs:
                   return ttsFail(lastError);
               }
 
+              private TtsResult requestTtsSingle(String text, String voice) {
+                  return requestTtsGeneric(ttsBody(text, voice).getBytes(StandardCharsets.UTF_8));
+              }
+
+              private TtsResult requestTtsMulti(String text, int count, String[] voices) {
+                  return requestTtsGeneric(multiSpeakerBody(text, count, voices).getBytes(StandardCharsets.UTF_8));
+              }
+
+              // ------------------------------------------------------------------
+              // Generation (single + broadcast)
+              // ------------------------------------------------------------------
               private void resetGenerateUi() {
                   generateBtn.setEnabled(true);
-                  generateBtn.setText("GENERATE AUDIO");
+                  generateBtn.setText(broadcastMode ? "GENERATE AUDIO" : "GENERATE AUDIO");
                   generateBtn.setBackgroundColor(BLUE);
                   stopBtn.setEnabled(false);
               }
 
               private void generateFullAudio(final String text) {
                   cancellationRequested = false;
-                  final List<String> chunks = splitTextIntoSmartChunks(text);
+                  final List<String> chunks = broadcastMode
+                          ? splitBroadcastChunks(text, speakerNames, speakerCount)
+                          : splitTextIntoSmartChunks(text);
                   final int total = chunks.size();
-                  if (total == 0) {
-                      resetGenerateUi();
-                      toast("No text to generate");
-                      return;
-                  }
+                  if (total == 0) { resetGenerateUi(); toast("No text to generate"); return; }
+
                   isGenerating = true;
                   setKeepAwake(true);
 
                   String cleanName = sanitizeFileName(userFileName);
                   final String baseName = cleanName.isEmpty() ? getDefaultFileName() : cleanName;
 
+                  // Snapshot broadcast state
+                  final boolean bMode = broadcastMode;
+                  final int bCount = speakerCount;
+                  final String[] bVoices = speakerVoices.clone();
+
                   executor.execute(new Runnable() {
-                      @Override
-                      public void run() {
+                      @Override public void run() {
                           File temp = new File(baseDir(), "tts_temp_" + System.currentTimeMillis() + ".wav");
                           int totalLen = 0;
                           int completed = 0;
@@ -1441,38 +1745,30 @@ jobs:
                               fos.write(wavHeader(0));
                               boolean broke = false;
                               for (int idx = 0; idx < total; idx++) {
-                                  if (cancellationRequested) {
-                                      broke = true;
-                                      break;
-                                  }
+                                  if (cancellationRequested) { broke = true; break; }
                                   final int n = idx + 1;
+                                  final int pct = (int) (100.0 * idx / total);
                                   runOnUiThread(new Runnable() {
-                                      @Override
-                                      public void run() {
-                                          statusText.setText("Generating part " + n + " of " + total);
+                                      @Override public void run() {
+                                          statusText.setText("Generating part " + n + "/" + total + " (" + pct + "%)");
                                       }
                                   });
                                   String ssml = applySSML(chunks.get(idx));
                                   if (ssml.trim().isEmpty() || ssml.equals("<speak></speak>")) continue;
 
-                                  TtsResult r = requestTts(ssml, selectedVoice);
-                                  if (cancellationRequested) {
-                                      broke = true;
-                                      break;
-                                  }
-                                  if (r.audio == null) {
-                                      error = r.error;
-                                      broke = true;
-                                      break;
-                                  }
+                                  TtsResult r = bMode
+                                          ? requestTtsMulti(ssml, bCount, bVoices)
+                                          : requestTtsSingle(ssml, selectedVoice);
+                                  if (cancellationRequested) { broke = true; break; }
+                                  if (r.audio == null) { error = r.error; broke = true; break; }
                                   fos.write(r.audio);
                                   totalLen += r.audio.length;
                                   completed++;
                                   final int doneNow = completed;
+                                  final int pctNow = (int) (100.0 * doneNow / total);
                                   runOnUiThread(new Runnable() {
-                                      @Override
-                                      public void run() {
-                                          statusText.setText("Part " + doneNow + " / " + total + " done");
+                                      @Override public void run() {
+                                          statusText.setText("Part " + doneNow + "/" + total + " done (" + pctNow + "%)");
                                       }
                                   });
                                   if (idx < total - 1) Thread.sleep(DELAY_BETWEEN_CHUNKS);
@@ -1481,49 +1777,43 @@ jobs:
                           } catch (Exception e) {
                               error = e.getMessage() == null ? e.toString() : e.getMessage();
                           } finally {
-                              if (fos != null) {
-                                  try { fos.close(); } catch (IOException ignored) { }
-                              }
+                              if (fos != null) { try { fos.close(); } catch (IOException ignored) { } }
                           }
 
                           final boolean partial = !finishedAll;
                           String outPath = null;
+                          File outFile = null;
                           if (totalLen > 0) {
                               try {
                                   RandomAccessFile raf = new RandomAccessFile(temp, "rw");
-                                  try {
-                                      raf.seek(0);
-                                      raf.write(wavHeader(totalLen));
-                                  } finally {
-                                      raf.close();
-                                  }
+                                  try { raf.seek(0); raf.write(wavHeader(totalLen)); } finally { raf.close(); }
+                                  // Always save into Audio Library (per requirement)
                                   File dest = partial
                                           ? new File(getLibraryDir(), "PARTIAL_" + baseName + ".wav")
-                                          : new File(baseDir(), baseName + ".wav");
+                                          : new File(getLibraryDir(), baseName + ".wav");
                                   if (dest.exists()) dest.delete();
-                                  if (!temp.renameTo(dest)) {
-                                      copyFile(temp, dest);
-                                      temp.delete();
-                                  }
+                                  if (!temp.renameTo(dest)) { copyFile(temp, dest); temp.delete(); }
                                   outPath = dest.getAbsolutePath();
-                              } catch (Exception e) {
-                                  error = "Could not save audio: " + e.getMessage();
-                              }
+                                  outFile = dest;
+                              } catch (Exception e) { error = "Could not save audio: " + e.getMessage(); }
                           } else {
                               temp.delete();
                           }
 
                           setKeepAwake(false);
                           final String fPath = outPath;
+                          final File fFile = outFile;
                           final String fError = error;
                           final int fCompleted = completed;
+                          final int fTotal = total;
+                          final boolean fPartial = partial;
                           runOnUiThread(new Runnable() {
-                              @Override
-                              public void run() {
+                              @Override public void run() {
                                   isGenerating = false;
                                   resetGenerateUi();
                                   if (fPath == null) {
                                       statusText.setText(fError != null ? "Failed: " + fError : "");
+                                      if (fError != null) showErrorDialog(fError);
                                       return;
                                   }
                                   generatedAudioPath = fPath;
@@ -1533,12 +1823,131 @@ jobs:
                                   playBtn.setText("PLAY");
                                   playBtn.setEnabled(true);
                                   generateBtn.setText("REGENERATE");
-                                  if (partial) {
-                                      statusText.setText((fError != null ? "Stopped: " + fError + ". " : "Stopped. ")
-                                              + fCompleted + " parts saved to Audio Library.");
-                                      toast("Partial Audio Auto-Saved to Library!");
+
+                                  String dur = measureDuration(fFile);
+                                  String durTxt = dur.isEmpty() ? "" : " • Duration " + dur;
+                                  if (fPartial) {
+                                      statusText.setText("Stopped at " + fCompleted + "/" + fTotal + " parts" + durTxt +
+                                              ". Partial audio saved to Audio Library." + (fError != null ? "\n" + fError : ""));
+                                      toast("Partial audio saved to Library");
                                   } else {
-                                      statusText.setText("Status: " + fCompleted + " parts completed.");
+                                      statusText.setText("Completed " + fCompleted + "/" + fTotal + " parts (100%)" + durTxt + ".");
+                                  }
+                              }
+                          });
+                      }
+                  });
+              }
+
+              // ------------------------------------------------------------------
+              // Script generation (Gemini text model via user's key)
+              // ------------------------------------------------------------------
+              private String buildScriptPrompt(String topic) {
+                  int minutes = DURATION_MINUTES[durationIndex];
+                  String durLine;
+                  if (minutes < 0) durLine = "as long as reasonable (max 45000 characters)";
+                  else durLine = "approximately " + minutes + " minutes (" + (minutes * CHARS_PER_MINUTE) + " characters)";
+
+                  StringBuilder sp = new StringBuilder();
+                  for (int i = 0; i < speakerCount; i++) {
+                      if (i > 0) sp.append(", ");
+                      sp.append(speakerNames[i]).append(" (Speaker ").append(i + 1).append(")");
+                  }
+                  String tone = selectedTone.equals("Custom") ? customTone : selectedTone;
+
+                  return "You are a scriptwriter. Write a natural podcast/broadcast script.\n\n"
+                          + "Topic: " + topic + "\n"
+                          + "Speakers: " + sp + "\n"
+                          + "Tone/Style: " + tone + "\n"
+                          + "Target length: " + durLine + "\n\n"
+                          + "Rules:\n"
+                          + "- Output ONLY the dialogue, one turn per line.\n"
+                          + "- Every line MUST start with the speaker name followed by a colon (:) exactly as given above (e.g. \"" + speakerNames[0] + ": ...\").\n"
+                          + "- Do NOT include timestamps, stage directions, headers, markdown, or quotes around the script.\n"
+                          + "- Do NOT write speaker names anywhere except as line prefixes.\n"
+                          + "- Use the configured tone throughout.\n"
+                          + "- Keep sentences speakable and pause-friendly.";
+              }
+
+              private void generateScript(final String topic) {
+                  if (getWorkingApiKey() == null) { showErrorDialog("Please add an API key first."); return; }
+                  if (topic == null || topic.trim().isEmpty()) { toast("Please enter a topic for the script"); return; }
+
+                  final Dialog pd = showProgressDialog("Generating script...");
+                  speak("Generating script");
+
+                  cancellationRequested = false;
+                  executor.execute(new Runnable() {
+                      @Override public void run() {
+                          String prompt = buildScriptPrompt(topic);
+                          JSONObject payload = new JSONObject();
+                          try {
+                              payload.put("contents", new JSONArray().put(
+                                      new JSONObject().put("parts", new JSONArray().put(
+                                              new JSONObject().put("text", prompt)))));
+                              payload.put("generationConfig", new JSONObject()
+                                      .put("maxOutputTokens", 8192)
+                                      .put("temperature", 0.7));
+                          } catch (JSONException ignored) { }
+
+                          byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
+                          String lastError = "Script generation failed";
+                          String script = null;
+
+                          int quotaRetry = 0;
+                          int netRetry = 0;
+                          while (true) {
+                              if (cancellationRequested) break;
+                              String key = getWorkingApiKey();
+                              if (key == null) { lastError = "No API keys"; break; }
+                              String url = "https://generativelanguage.googleapis.com/v1beta/models/" + TEXT_MODEL
+                                      + ":generateContent?key=" + key;
+                              HttpResp r = httpRequest(url, "POST", "application/json", body, 120000, true);
+                              if (r.code == 200) {
+                                  try {
+                                      JSONObject root = new JSONObject(r.body);
+                                      JSONArray cands = root.optJSONArray("candidates");
+                                      if (cands != null && cands.length() > 0) {
+                                          JSONObject content = cands.getJSONObject(0).optJSONObject("content");
+                                          if (content != null) {
+                                              JSONArray parts = content.optJSONArray("parts");
+                                              if (parts != null && parts.length() > 0) {
+                                                  script = parts.getJSONObject(0).optString("text", "");
+                                              }
+                                          }
+                                      }
+                                  } catch (Exception ignored) { }
+                                  if (script == null || script.trim().isEmpty()) lastError = "Empty script returned";
+                                  break;
+                              } else if (r.code < 0 && netRetry < 2) {
+                                  netRetry++;
+                                  try { Thread.sleep(1500L * netRetry); }
+                                  catch (InterruptedException e) { break; }
+                                  continue;
+                              } else if ((r.code == 429 || r.code == 403) && quotaRetry < 10) {
+                                  rotateKey();
+                                  quotaRetry++;
+                                  try { Thread.sleep(800); }
+                                  catch (InterruptedException e) { break; }
+                                  continue;
+                              } else {
+                                  lastError = "HTTP " + r.code + ": " + truncate(r.body, 200);
+                                  break;
+                              }
+                          }
+
+                          final String finalScript = script;
+                          final String finalError = lastError;
+                          runOnUiThread(new Runnable() {
+                              @Override public void run() {
+                                  try { pd.dismiss(); } catch (Exception ignored) { }
+                                  if (finalScript != null && !finalScript.trim().isEmpty()) {
+                                      generatedScript = finalScript;
+                                      if (textInput != null) textInput.setText(generatedScript);
+                                      saveSettings();
+                                      toast("Script ready. You can edit it before generating audio.");
+                                  } else {
+                                      showErrorDialog("Script generation failed.\n" + finalError);
                                   }
                               }
                           });
@@ -1549,11 +1958,6 @@ jobs:
               // ------------------------------------------------------------------
               // Advanced player (Audio Library)
               // ------------------------------------------------------------------
-              private static String formatTime(int ms) {
-                  int ts = ms / 1000;
-                  return String.format(Locale.US, "%02d:%02d", ts / 60, ts % 60);
-              }
-
               private void openAdvancedPlayer(File file) {
                   final MediaPlayer p = new MediaPlayer();
                   try {
@@ -1613,8 +2017,7 @@ jobs:
 
                   final Runnable[] updater = new Runnable[1];
                   updater[0] = new Runnable() {
-                      @Override
-                      public void run() {
+                      @Override public void run() {
                           if (playing[0]) {
                               try {
                                   int pos = p.getCurrentPosition();
@@ -1627,8 +2030,7 @@ jobs:
                   };
 
                   final Runnable applySpeed = new Runnable() {
-                      @Override
-                      public void run() {
+                      @Override public void run() {
                           try {
                               PlaybackParams params = p.getPlaybackParams();
                               params.setSpeed(speed[0]);
@@ -1638,83 +2040,53 @@ jobs:
                   };
 
                   back.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          try { p.seekTo(Math.max(0, p.getCurrentPosition() - 10000)); } catch (Exception ignored) { }
-                      }
+                      @Override public void onClick(View v) { try { p.seekTo(Math.max(0, p.getCurrentPosition() - 10000)); } catch (Exception ignored) { } }
                   });
                   fwd.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          try { p.seekTo(Math.min(duration, p.getCurrentPosition() + 10000)); } catch (Exception ignored) { }
-                      }
+                      @Override public void onClick(View v) { try { p.seekTo(Math.min(duration, p.getCurrentPosition() + 10000)); } catch (Exception ignored) { } }
                   });
                   play.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
+                      @Override public void onClick(View v) {
                           try {
-                              if (playing[0]) {
-                                  p.pause();
-                                  play.setText("PLAY");
-                                  playing[0] = false;
-                              } else {
-                                  p.start();
-                                  applySpeed.run();
-                                  play.setText("PAUSE");
-                                  playing[0] = true;
-                                  h.post(updater[0]);
-                              }
+                              if (playing[0]) { p.pause(); play.setText("PLAY"); playing[0] = false; }
+                              else { p.start(); applySpeed.run(); play.setText("PAUSE"); playing[0] = true; h.post(updater[0]); }
                           } catch (Exception ignored) { }
                       }
                   });
                   slower.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
+                      @Override public void onClick(View v) {
                           speed[0] = Math.max(0.5f, speed[0] - 0.25f);
                           if (playing[0]) applySpeed.run();
                           speedTxt.setText(String.format(Locale.US, "Speed: %.2fx", speed[0]));
                       }
                   });
                   faster.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
+                      @Override public void onClick(View v) {
                           speed[0] = Math.min(2.0f, speed[0] + 0.25f);
                           if (playing[0]) applySpeed.run();
                           speedTxt.setText(String.format(Locale.US, "Speed: %.2fx", speed[0]));
                       }
                   });
                   seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                      @Override
-                      public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                      @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
                           if (fromUser) {
                               try { p.seekTo(progress); } catch (Exception ignored) { }
                               time.setText(formatTime(progress) + " / " + formatTime(duration));
                           }
                       }
-
-                      @Override
-                      public void onStartTrackingTouch(SeekBar sb) { }
-
-                      @Override
-                      public void onStopTrackingTouch(SeekBar sb) { }
+                      @Override public void onStartTrackingTouch(SeekBar sb) { }
+                      @Override public void onStopTrackingTouch(SeekBar sb) { }
                   });
                   p.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                      @Override
-                      public void onCompletion(MediaPlayer mp) {
-                          playing[0] = false;
-                          play.setText("PLAY");
-                          seek.setProgress(duration);
+                      @Override public void onCompletion(MediaPlayer mp) {
+                          playing[0] = false; play.setText("PLAY"); seek.setProgress(duration);
                       }
                   });
                   close.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          dlg.dismiss();
-                      }
+                      @Override public void onClick(View v) { dlg.dismiss(); }
                   });
-                  dlg.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
-                      @Override
-                      public void onDismiss(android.content.DialogInterface di) {
+                  dlg.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                      @Override public void onDismiss(DialogInterface di) {
                           playing[0] = false;
                           h.removeCallbacksAndMessages(null);
                           try { p.stop(); } catch (Exception ignored) { }
@@ -1725,7 +2097,7 @@ jobs:
               }
 
               // ------------------------------------------------------------------
-              // Audio Library
+              // Audio Library (with delete confirmation)
               // ------------------------------------------------------------------
               private void showAudioLibrary() {
                   final ScrollView sv = new ScrollView(this);
@@ -1734,8 +2106,7 @@ jobs:
                   final AlertDialog dlg = new AlertDialog.Builder(this).setTitle("Audio Library").setView(sv).create();
 
                   File[] files = getLibraryDir().listFiles(new java.io.FilenameFilter() {
-                      @Override
-                      public boolean accept(File dir, String name) {
+                      @Override public boolean accept(File dir, String name) {
                           return name.toLowerCase(Locale.ROOT).endsWith(".wav");
                       }
                   });
@@ -1746,15 +2117,13 @@ jobs:
                       list.addView(empty);
                   } else {
                       Arrays.sort(files, new Comparator<File>() {
-                          @Override
-                          public int compare(File a, File b) {
-                              return Long.compare(b.lastModified(), a.lastModified());
-                          }
+                          @Override public int compare(File a, File b) { return Long.compare(b.lastModified(), a.lastModified()); }
                       });
                       for (final File f : files) {
                           LinearLayout row = vbox(10);
                           row.setBackgroundColor(Color.parseColor("#F0F0F0"));
-                          TextView name = makeText(f.getName(), 14, Color.DKGRAY, false, Gravity.START);
+                          String sizeTxt = String.format(Locale.US, "%.1f KB", f.length() / 1024.0);
+                          TextView name = makeText(f.getName() + "  (" + sizeTxt + ")", 13, Color.DKGRAY, false, Gravity.START);
                           row.addView(name);
 
                           LinearLayout btns = hbox();
@@ -1767,24 +2136,26 @@ jobs:
                           row.addView(btns, mw(8));
 
                           play.setOnClickListener(new View.OnClickListener() {
-                              @Override
-                              public void onClick(View v) {
-                                  openAdvancedPlayer(f);
-                              }
+                              @Override public void onClick(View v) { openAdvancedPlayer(f); }
                           });
                           dl.setOnClickListener(new View.OnClickListener() {
-                              @Override
-                              public void onClick(View v) {
-                                  saveToDownloads(f, f.getName(), "Saved to Downloads Folder!");
-                              }
+                              @Override public void onClick(View v) { saveToDownloads(f, f.getName(), "Saved to Downloads Folder!"); }
                           });
                           del.setOnClickListener(new View.OnClickListener() {
-                              @Override
-                              public void onClick(View v) {
-                                  f.delete();
-                                  toast("Deleted");
-                                  dlg.dismiss();
-                                  showAudioLibrary();
+                              @Override public void onClick(View v) {
+                                  new AlertDialog.Builder(MainActivity.this)
+                                          .setTitle("Delete audio?")
+                                          .setMessage("Delete \"" + f.getName() + "\" permanently?")
+                                          .setPositiveButton("Yes, Delete", new DialogInterface.OnClickListener() {
+                                              @Override public void onClick(DialogInterface di, int which) {
+                                                  if (f.delete()) toast("Deleted");
+                                                  else toast("Could not delete file");
+                                                  dlg.dismiss();
+                                                  showAudioLibrary();
+                                              }
+                                          })
+                                          .setNegativeButton("No, Cancel", null)
+                                          .show();
                               }
                           });
                           list.addView(row, mw(5));
@@ -1794,92 +2165,121 @@ jobs:
                   Button close = makeBtn("CLOSE", GREY);
                   list.addView(close, mw(10));
                   close.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          dlg.dismiss();
-                      }
+                      @Override public void onClick(View v) { dlg.dismiss(); }
                   });
                   showDlg(dlg);
               }
 
               // ------------------------------------------------------------------
-              // More Options
+              // WhatsApp with fallbacks
               // ------------------------------------------------------------------
+              private void openWhatsAppChat(String number) {
+                  String digits = number == null ? "" : number.replaceAll("[^0-9]", "");
+                  Uri uri = Uri.parse("https://wa.me/" + digits);
+                  // Try main WhatsApp
+                  Intent wa = new Intent(Intent.ACTION_VIEW, uri).setPackage("com.whatsapp");
+                  if (wa.resolveActivity(getPackageManager()) != null) {
+                      try { startActivity(wa); return; } catch (Exception ignored) { }
+                  }
+                  // Try WhatsApp Business
+                  Intent wab = new Intent(Intent.ACTION_VIEW, uri).setPackage("com.whatsapp.w4b");
+                  if (wab.resolveActivity(getPackageManager()) != null) {
+                      try { startActivity(wab); return; } catch (Exception ignored) { }
+                  }
+                  // Fallback: let user pick (browser / any app)
+                  try {
+                      Intent fallback = new Intent(Intent.ACTION_VIEW, uri);
+                      startActivity(Intent.createChooser(fallback, "Open with"));
+                  } catch (Exception e) {
+                      toast("No app available to open WhatsApp");
+                  }
+              }
+
+              private void openWhatsAppChannel(String url) {
+                  if (url == null || url.isEmpty()) { toast("Channel link missing"); return; }
+                  Uri uri = Uri.parse(url);
+                  Intent wa = new Intent(Intent.ACTION_VIEW, uri).setPackage("com.whatsapp");
+                  if (wa.resolveActivity(getPackageManager()) != null) {
+                      try { startActivity(wa); return; } catch (Exception ignored) { }
+                  }
+                  Intent wab = new Intent(Intent.ACTION_VIEW, uri).setPackage("com.whatsapp.w4b");
+                  if (wab.resolveActivity(getPackageManager()) != null) {
+                      try { startActivity(wab); return; } catch (Exception ignored) { }
+                  }
+                  try {
+                      startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                  } catch (Exception e) {
+                      toast("Cannot open channel link");
+                  }
+              }
+
               private void openUrl(String url) {
                   try {
                       Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                       i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                       startActivity(i);
-                  } catch (Exception e) {
-                      toast("Cannot open link");
-                  }
+                  } catch (Exception e) { toast("Cannot open link"); }
               }
 
+              // ------------------------------------------------------------------
+              // More Options
+              // ------------------------------------------------------------------
               private void showMoreOptions() {
+                  ScrollView sv = new ScrollView(this);
                   LinearLayout l = vbox(18);
+                  sv.addView(l);
+
+                  TextView info = makeText(AppConfig.APP_NAME + "\nVersion: " + getCurrentVersion()
+                          + "\nDeveloper: " + AppConfig.DEVELOPER, 13, Color.DKGRAY, false, Gravity.CENTER);
+                  info.setPadding(0, 0, 0, dp(10));
+                  l.addView(info);
+
+                  final Button broadcastToggle = makeBtn(
+                          broadcastMode ? "Broadcast Mode: ON (tap to turn OFF)" : "Broadcast Mode: OFF (tap to turn ON)",
+                          broadcastMode ? GREEN : BLUE_GREY);
                   Button library = makeBtn("Audio Library", GREEN);
                   Button update = makeBtn("Check for Update", DEEP_ORANGE);
                   Button feedback = makeBtn("Feedback", PURPLE);
                   Button whatsapp = makeBtn("Contact Developer", Color.parseColor("#25D366"));
                   Button channel = makeBtn("WhatsApp Channel", Color.parseColor("#075E54"));
-                  Button about = makeBtn("About & Support", BLUE);
                   Button close = makeBtn("CLOSE", GREY);
-                  l.addView(library);
+
+                  l.addView(broadcastToggle);
+                  l.addView(library, mw(8));
                   l.addView(update, mw(8));
                   l.addView(feedback, mw(8));
                   l.addView(whatsapp, mw(8));
                   l.addView(channel, mw(8));
-                  l.addView(about, mw(8));
                   l.addView(close, mw(12));
 
-                  ScrollView sv = new ScrollView(this);
-                  sv.addView(l);
                   final AlertDialog dlg = new AlertDialog.Builder(this).setTitle("More Options").setView(sv).create();
 
-                  library.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          showAudioLibrary();
+                  broadcastToggle.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          broadcastMode = !broadcastMode;
+                          saveSettings();
+                          dlg.dismiss();
+                          rebuildContent();
+                          toast(broadcastMode ? "Broadcast Mode ON" : "Single Voice Mode");
                       }
+                  });
+                  library.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { dlg.dismiss(); showAudioLibrary(); }
                   });
                   update.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          checkForUpdate(false);
-                      }
+                      @Override public void onClick(View v) { dlg.dismiss(); checkForUpdate(false); }
                   });
                   feedback.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          openFeedbackDialog();
-                      }
+                      @Override public void onClick(View v) { dlg.dismiss(); openFeedbackDialog(); }
                   });
                   whatsapp.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          dlg.dismiss();
-                          openUrl("https://wa.me/" + AppConfig.WA_NUMBER);
-                      }
+                      @Override public void onClick(View v) { dlg.dismiss(); openWhatsAppChat(AppConfig.WA_NUMBER); }
                   });
                   channel.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          dlg.dismiss();
-                          openUrl(AppConfig.CHANNEL_URL);
-                      }
-                  });
-                  about.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          Toast.makeText(MainActivity.this, AppConfig.APP_NAME + "\nVersion: " + getCurrentVersion()
-                                  + "\nDeveloper: " + AppConfig.DEVELOPER, Toast.LENGTH_LONG).show();
-                      }
+                      @Override public void onClick(View v) { dlg.dismiss(); openWhatsAppChannel(AppConfig.CHANNEL_URL); }
                   });
                   close.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          dlg.dismiss();
-                      }
+                      @Override public void onClick(View v) { dlg.dismiss(); }
                   });
                   showDlg(dlg);
               }
@@ -1920,32 +2320,26 @@ jobs:
                       l.addView(row, mw(0));
 
                       test.setOnClickListener(new View.OnClickListener() {
-                          @Override
-                          public void onClick(View v) {
+                          @Override public void onClick(View v) {
                               final String key = et.getText().toString().trim();
-                              if (key.isEmpty()) {
-                                  toast("Please enter API key " + n + " first");
-                                  return;
-                              }
+                              if (key.isEmpty()) { toast("Please enter key " + n); return; }
                               final Dialog pd = showProgressDialog("Testing Key " + n + "...");
                               executor.execute(new Runnable() {
-                                  @Override
-                                  public void run() {
+                                  @Override public void run() {
                                       String url = "https://generativelanguage.googleapis.com/v1beta/models/"
                                               + TTS_MODELS[0] + ":generateContent?key=" + key;
                                       final HttpResp r = httpRequest(url, "POST", "application/json",
                                               ttsBody("test", "Puck").getBytes(StandardCharsets.UTF_8), 120000, false);
                                       runOnUiThread(new Runnable() {
-                                          @Override
-                                          public void run() {
+                                          @Override public void run() {
                                               try { pd.dismiss(); } catch (Exception ignored) { }
                                               if (r.code == 200) {
-                                                  showSuccessDialog(null, "✓ Key " + n + " is Valid! TTS working.");
+                                                  showSuccessDialog(null, "Key " + n + " is valid. TTS working.");
                                               } else if (r.code == 429) {
-                                                  showErrorDialog("Key " + n + " valid, but Rate Limit reached (429).");
+                                                  showErrorDialog("Key " + n + " valid but rate limited (429).");
                                               } else {
                                                   showErrorDialog("Key " + n + " failed.\nCode: " + r.code
-                                                          + "\nResponse: " + r.body);
+                                                          + "\n" + truncate(r.body, 300));
                                               }
                                           }
                                       });
@@ -1964,8 +2358,7 @@ jobs:
 
                   final AlertDialog dlg = new AlertDialog.Builder(this).setTitle("API Configuration").setView(sv).create();
                   save.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
+                      @Override public void onClick(View v) {
                           for (int i = 0; i < KEY_COUNT; i++) apiKeys[i] = fields[i].getText().toString().trim();
                           saveSettings();
                           toast("Keys Saved!");
@@ -1973,37 +2366,33 @@ jobs:
                       }
                   });
                   close.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          dlg.dismiss();
-                      }
+                      @Override public void onClick(View v) { dlg.dismiss(); }
                   });
                   showDlg(dlg);
               }
 
               // ------------------------------------------------------------------
-              // Main screen
+              // Spinners
               // ------------------------------------------------------------------
-              private void setupSpinner(Spinner spinner, final String[] list, String selected, final boolean isVoice) {
-                  ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, list);
+              private void setupSpinner(Spinner spinner, final String[] display, final String[] values,
+                                        String selected, final java.util.function.Consumer<String> onSelect) {
+                  ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, display);
                   adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
                   spinner.setAdapter(adapter);
-                  for (int i = 0; i < list.length; i++) {
-                      if (list[i].equals(selected)) spinner.setSelection(i);
+                  for (int i = 0; i < values.length; i++) {
+                      if (values[i].equals(selected)) { spinner.setSelection(i); break; }
                   }
                   spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                      @Override
-                      public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                          if (isVoice) selectedVoice = list[position];
-                          else selectedModel = list[position];
-                          saveSettings();
+                      @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                          if (position >= 0 && position < values.length) onSelect.accept(values[position]);
                       }
-
-                      @Override
-                      public void onNothingSelected(AdapterView<?> parent) { }
+                      @Override public void onNothingSelected(AdapterView<?> parent) { }
                   });
               }
 
+              // ------------------------------------------------------------------
+              // Main UI
+              // ------------------------------------------------------------------
               private void buildMainUi() {
                   final ScrollView scroll = new ScrollView(this);
                   scroll.setClipToPadding(false);
@@ -2022,8 +2411,42 @@ jobs:
                   Button optBtn = makeBtn("More Options", BLUE_GREY);
                   root.addView(optBtn, mw(0));
 
+                  contentContainer = new LinearLayout(this);
+                  contentContainer.setOrientation(LinearLayout.VERTICAL);
+                  root.addView(contentContainer, mw(10));
+
+                  setContentView(scroll);
+
+                  if (Build.VERSION.SDK_INT >= 35) {
+                      scroll.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                          @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                              android.graphics.Insets bars = insets.getInsets(
+                                      WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                              android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                              v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                              return WindowInsets.CONSUMED;
+                          }
+                      });
+                  }
+
+                  optBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { showMoreOptions(); }
+                  });
+
+                  rebuildContent();
+              }
+
+              private void rebuildContent() {
+                  if (contentContainer == null) return;
+                  contentContainer.removeAllViews();
+                  if (broadcastMode) buildBroadcastControls();
+                  else buildSingleVoiceControls();
+              }
+
+              private void buildSingleVoiceControls() {
+                  // Text input
                   textInput = new EditText(this);
-                  textInput.setHint("Type text here... Max 25,000 chars");
+                  textInput.setHint("Type text here... Max " + MAX_TOTAL_CHARS + " chars");
                   textInput.setBackgroundColor(FIELD_BG);
                   textInput.setPadding(dp(10), dp(10), dp(10), dp(10));
                   textInput.setGravity(Gravity.TOP);
@@ -2032,13 +2455,14 @@ jobs:
                           | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
                   LinearLayout.LayoutParams tp = mw(10);
                   tp.height = dp(140);
-                  root.addView(textInput, tp);
+                  contentContainer.addView(textInput, tp);
 
                   charCountText = makeText("Characters: 0 / " + MAX_TOTAL_CHARS, 10, Color.parseColor("#666666"),
                           false, Gravity.END);
                   charCountText.setPadding(0, dp(4), 0, dp(8));
-                  root.addView(charCountText);
+                  contentContainer.addView(charCountText);
 
+                  // Voice + Model
                   LinearLayout pickers = hbox();
                   LinearLayout colVoice = new LinearLayout(this);
                   colVoice.setOrientation(LinearLayout.VERTICAL);
@@ -2054,35 +2478,55 @@ jobs:
                   colModel.addView(modelSpin, mw(2));
                   pickers.addView(colVoice, wt(1, 0, 4));
                   pickers.addView(colModel, wt(1, 4, 0));
-                  root.addView(pickers, mw(0));
+                  contentContainer.addView(pickers, mw(0));
 
+                  // Tone
+                  LinearLayout toneRow = new LinearLayout(this);
+                  toneRow.setOrientation(LinearLayout.VERTICAL);
+                  toneRow.addView(makeText("Tone / Style:", 12, Color.DKGRAY, false, Gravity.START));
+                  Spinner toneSpin = new Spinner(this);
+                  toneSpin.setBackgroundColor(FIELD_BG);
+                  toneRow.addView(toneSpin, mw(2));
+                  contentContainer.addView(toneRow, mw(8));
+
+                  final EditText customToneInput = new EditText(this);
+                  customToneInput.setHint("Custom tone (used when 'Custom' selected)");
+                  customToneInput.setSingleLine(true);
+                  customToneInput.setText(customTone);
+                  customToneInput.setBackgroundColor(FIELD_BG);
+                  customToneInput.setPadding(dp(8), dp(8), dp(8), dp(8));
+                  contentContainer.addView(customToneInput, mw(4));
+
+                  // File name
                   final EditText fileNameInput = new EditText(this);
                   fileNameInput.setHint("File name (Optional)");
                   fileNameInput.setSingleLine(true);
                   fileNameInput.setText(userFileName);
                   fileNameInput.setBackgroundColor(FIELD_BG);
                   fileNameInput.setPadding(dp(8), dp(8), dp(8), dp(8));
-                  root.addView(fileNameInput, mw(8));
+                  contentContainer.addView(fileNameInput, mw(8));
 
+                  // Status
                   statusText = makeText("", 11, DEEP_ORANGE, false, Gravity.CENTER);
                   statusText.setPadding(0, dp(8), 0, dp(8));
-                  root.addView(statusText);
+                  contentContainer.addView(statusText);
 
+                  // Generate
                   generateBtn = makeBtn("GENERATE AUDIO", BLUE);
                   generateBtn.setTextSize(15);
                   generateBtn.setTypeface(Typeface.DEFAULT_BOLD);
-                  root.addView(generateBtn, mw(0));
+                  contentContainer.addView(generateBtn, mw(0));
 
+                  // Result
                   resultLayout = hbox();
                   resultLayout.setVisibility(View.GONE);
                   playBtn = makeSmallBtn("PLAY", GREEN);
-                  Button saveLibBtn = makeSmallBtn("SAVE TO LIBRARY", PURPLE);
                   Button downloadBtn = makeSmallBtn("DOWNLOAD", ORANGE);
-                  resultLayout.addView(playBtn, wt(1, 0, 0));
-                  resultLayout.addView(saveLibBtn, wt(1, 4, 0));
+                  resultLayout.addView(playBtn, wt(1, 0, 4));
                   resultLayout.addView(downloadBtn, wt(1, 4, 0));
-                  root.addView(resultLayout, mw(8));
+                  contentContainer.addView(resultLayout, mw(8));
 
+                  // Bottom row
                   LinearLayout bottom = hbox();
                   Button apiBtn = makeSmallBtn("API KEYS", PURPLE);
                   stopBtn = makeSmallBtn("STOP", RED);
@@ -2091,36 +2535,23 @@ jobs:
                   bottom.addView(apiBtn, wt(1, 0, 0));
                   bottom.addView(stopBtn, wt(1, 4, 4));
                   bottom.addView(exitBtn, wt(1, 0, 0));
-                  root.addView(bottom, mw(8));
+                  contentContainer.addView(bottom, mw(8));
 
-                  setContentView(scroll);
-
-                  // Android 15+ draws edge-to-edge: keep the content clear of status / navigation bars and keyboard
-                  if (Build.VERSION.SDK_INT >= 35) {
-                      scroll.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-                          @Override
-                          public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                              android.graphics.Insets bars = insets.getInsets(
-                                      WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                              android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
-                              v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
-                              return WindowInsets.CONSUMED;
-                          }
-                      });
-                  }
-
-                  setupSpinner(voiceSpin, ALL_VOICES, selectedVoice, true);
-                  setupSpinner(modelSpin, TTS_MODELS, selectedModel, false);
+                  // Wire up
+                  setupSpinner(voiceSpin, VOICE_LABELS, VOICE_NAMES, selectedVoice, new java.util.function.Consumer<String>() {
+                      @Override public void accept(String v) { selectedVoice = v; saveSettings(); }
+                  });
+                  setupSpinner(modelSpin, TTS_MODELS, TTS_MODELS, selectedModel, new java.util.function.Consumer<String>() {
+                      @Override public void accept(String v) { selectedModel = v; saveSettings(); }
+                  });
+                  setupSpinner(toneSpin, TONES, TONES, selectedTone, new java.util.function.Consumer<String>() {
+                      @Override public void accept(String v) { selectedTone = v; saveSettings(); }
+                  });
 
                   textInput.addTextChangedListener(new TextWatcher() {
-                      @Override
-                      public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
-
-                      @Override
-                      public void onTextChanged(CharSequence s, int a, int b, int c) { }
-
-                      @Override
-                      public void afterTextChanged(Editable e) {
+                      @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void afterTextChanged(Editable e) {
                           int count = e.length();
                           charCountText.setText("Characters: " + count + " / " + MAX_TOTAL_CHARS);
                           charCountText.setTextColor(count > MAX_TOTAL_CHARS ? RED : Color.parseColor("#666666"));
@@ -2128,86 +2559,40 @@ jobs:
                   });
 
                   fileNameInput.addTextChangedListener(new TextWatcher() {
-                      @Override
-                      public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void afterTextChanged(Editable e) { userFileName = e.toString(); saveSettings(); }
+                  });
 
-                      @Override
-                      public void onTextChanged(CharSequence s, int a, int b, int c) { }
-
-                      @Override
-                      public void afterTextChanged(Editable e) {
-                          userFileName = e.toString();
-                          saveSettings();
-                      }
+                  customToneInput.addTextChangedListener(new TextWatcher() {
+                      @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void afterTextChanged(Editable e) { customTone = e.toString(); saveSettings(); }
                   });
 
                   playBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          if (generatedAudioPath == null) {
-                              toast("Generate audio first");
-                              return;
-                          }
+                      @Override public void onClick(View v) {
+                          if (generatedAudioPath == null) { toast("Generate audio first"); return; }
                           if (mainPlayer == null) prepareMainPlayer(generatedAudioPath);
                           toggleMainPlayPause();
                       }
                   });
 
-                  saveLibBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          if (generatedAudioPath == null) return;
-                          String base = generatedBaseName != null ? generatedBaseName : getDefaultFileName();
-                          final File src = new File(generatedAudioPath);
-                          final File dest = new File(getLibraryDir(), base + ".wav");
-                          if (src.getAbsolutePath().equals(dest.getAbsolutePath())) {
-                              toast("Already in Audio Library");
-                              return;
-                          }
-                          executor.execute(new Runnable() {
-                              @Override
-                              public void run() {
-                                  try {
-                                      copyFile(src, dest);
-                                      toast("Saved to Audio Library!");
-                                  } catch (Exception e) {
-                                      toast("Save failed: " + e.getMessage());
-                                  }
-                              }
-                          });
-                      }
-                  });
-
                   downloadBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          if (generatedAudioPath == null) {
-                              toast("No audio found");
-                              return;
-                          }
+                      @Override public void onClick(View v) {
+                          if (generatedAudioPath == null) { toast("No audio found"); return; }
                           String base = generatedBaseName != null ? generatedBaseName : getDefaultFileName();
                           saveToDownloads(new File(generatedAudioPath), base + ".wav", "Downloaded to Mobile Storage!");
                       }
                   });
 
                   generateBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
+                      @Override public void onClick(View v) {
                           if (isGenerating) return;
                           String currentText = textInput.getText().toString();
-                          if (currentText.trim().isEmpty()) {
-                              toast("Please enter text first!");
-                              return;
-                          }
-                          if (getWorkingApiKey() == null) {
-                              toast("Please configure API Key first!");
-                              showApiSettings();
-                              return;
-                          }
-                          if (currentText.length() > MAX_TOTAL_CHARS) {
-                              toast("Text exceeds " + MAX_TOTAL_CHARS + " characters limit!");
-                              return;
-                          }
+                          if (currentText.trim().isEmpty()) { toast("Please enter text first!"); return; }
+                          if (getWorkingApiKey() == null) { toast("Please configure API Key first!"); showApiSettings(); return; }
+                          if (currentText.length() > MAX_TOTAL_CHARS) { toast("Text exceeds " + MAX_TOTAL_CHARS + " characters!"); return; }
 
                           releaseMainPlayer();
                           playBtn.setEnabled(false);
@@ -2222,41 +2607,275 @@ jobs:
                   });
 
                   stopBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
+                      @Override public void onClick(View v) {
                           if (!isGenerating || cancellationRequested) return;
                           cancellationRequested = true;
                           HttpURLConnection c = activeConn;
-                          if (c != null) {
-                              try { c.disconnect(); } catch (Exception ignored) { }
-                          }
+                          if (c != null) { try { c.disconnect(); } catch (Exception ignored) { } }
                           statusText.setText("Stopping... saving partial audio...");
                           stopBtn.setEnabled(false);
                       }
                   });
 
                   apiBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          showApiSettings();
-                      }
-                  });
-                  optBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          showMoreOptions();
-                      }
+                      @Override public void onClick(View v) { showApiSettings(); }
                   });
                   exitBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          finish();
+                      @Override public void onClick(View v) { finish(); }
+                  });
+              }
+
+              private void buildBroadcastControls() {
+                  TextView head = makeText("Broadcast Mode", 16, GREEN, true, Gravity.CENTER);
+                  head.setPadding(0, 0, 0, dp(6));
+                  contentContainer.addView(head);
+
+                  // Speaker count
+                  LinearLayout countRow = new LinearLayout(this);
+                  countRow.setOrientation(LinearLayout.VERTICAL);
+                  countRow.addView(makeText("Number of Speakers (2-6):", 12, Color.DKGRAY, false, Gravity.START));
+                  Spinner countSpin = new Spinner(this);
+                  countSpin.setBackgroundColor(FIELD_BG);
+                  countRow.addView(countSpin, mw(2));
+                  contentContainer.addView(countRow, mw(0));
+
+                  String[] counts = {"2", "3", "4", "5", "6"};
+                  final String[] countVals = {"2", "3", "4", "5", "6"};
+                  setupSpinner(countSpin, counts, countVals, String.valueOf(speakerCount),
+                          new java.util.function.Consumer<String>() {
+                              @Override public void accept(String v) {
+                                  try { speakerCount = Integer.parseInt(v); } catch (Exception e) { speakerCount = 2; }
+                                  saveSettings();
+                                  rebuildContent();
+                              }
+                          });
+
+                  // Per-speaker config
+                  for (int i = 0; i < speakerCount; i++) {
+                      final int idx = i;
+                      LinearLayout card = vbox(8);
+                      card.setBackgroundColor(Color.parseColor("#F0F0F0"));
+                      TextView label = makeText("Speaker " + (i + 1), 13, Color.DKGRAY, true, Gravity.START);
+                      card.addView(label);
+
+                      final EditText nameInput = new EditText(this);
+                      nameInput.setHint("Display name");
+                      nameInput.setSingleLine(true);
+                      nameInput.setText(speakerNames[i]);
+                      nameInput.setBackgroundColor(Color.WHITE);
+                      nameInput.setPadding(dp(6), dp(6), dp(6), dp(6));
+                      card.addView(nameInput, mw(4));
+
+                      Spinner voiceSp = new Spinner(this);
+                      voiceSp.setBackgroundColor(Color.WHITE);
+                      card.addView(voiceSp, mw(4));
+
+                      setupSpinner(voiceSp, VOICE_LABELS, VOICE_NAMES, speakerVoices[i],
+                              new java.util.function.Consumer<String>() {
+                                  @Override public void accept(String v) { speakerVoices[idx] = v; saveSettings(); }
+                              });
+
+                      nameInput.addTextChangedListener(new TextWatcher() {
+                          @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                          @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                          @Override public void afterTextChanged(Editable e) {
+                              String txt = e.toString().trim();
+                              if (txt.isEmpty()) txt = "Speaker " + (idx + 1);
+                              speakerNames[idx] = txt;
+                              saveSettings();
+                          }
+                      });
+
+                      contentContainer.addView(card, mw(8));
+                  }
+
+                  // Tone
+                  LinearLayout toneRow = new LinearLayout(this);
+                  toneRow.setOrientation(LinearLayout.VERTICAL);
+                  toneRow.addView(makeText("Tone / Style:", 12, Color.DKGRAY, false, Gravity.START));
+                  Spinner toneSpin = new Spinner(this);
+                  toneSpin.setBackgroundColor(FIELD_BG);
+                  toneRow.addView(toneSpin, mw(2));
+                  contentContainer.addView(toneRow, mw(8));
+
+                  final EditText customToneInput = new EditText(this);
+                  customToneInput.setHint("Custom tone (used when 'Custom' selected)");
+                  customToneInput.setSingleLine(true);
+                  customToneInput.setText(customTone);
+                  customToneInput.setBackgroundColor(FIELD_BG);
+                  customToneInput.setPadding(dp(8), dp(8), dp(8), dp(8));
+                  contentContainer.addView(customToneInput, mw(4));
+
+                  // Duration
+                  LinearLayout durRow = new LinearLayout(this);
+                  durRow.setOrientation(LinearLayout.VERTICAL);
+                  durRow.addView(makeText("Duration:", 12, Color.DKGRAY, false, Gravity.START));
+                  Spinner durSpin = new Spinner(this);
+                  durSpin.setBackgroundColor(FIELD_BG);
+                  durRow.addView(durSpin, mw(2));
+                  contentContainer.addView(durRow, mw(8));
+
+                  // Topic
+                  final EditText topicInput = new EditText(this);
+                  topicInput.setHint("Enter topic or script prompt...");
+                  topicInput.setBackgroundColor(FIELD_BG);
+                  topicInput.setPadding(dp(8), dp(8), dp(8), dp(8));
+                  topicInput.setGravity(Gravity.TOP);
+                  topicInput.setTextSize(13);
+                  topicInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                          | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                  LinearLayout.LayoutParams ttp = mw(8);
+                  ttp.height = dp(80);
+                  contentContainer.addView(topicInput, ttp);
+
+                  // Create Script button
+                  Button createScriptBtn = makeBtn("CREATE SCRIPT", PURPLE);
+                  contentContainer.addView(createScriptBtn, mw(8));
+
+                  // Script editor (user-editable)
+                  textInput = new EditText(this);
+                  textInput.setHint("Script will appear here (editable). Format: " + speakerNames[0] + ": ...");
+                  textInput.setBackgroundColor(FIELD_BG);
+                  textInput.setPadding(dp(10), dp(10), dp(10), dp(10));
+                  textInput.setGravity(Gravity.TOP);
+                  textInput.setTextSize(13);
+                  textInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                          | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                  if (!generatedScript.isEmpty()) textInput.setText(generatedScript);
+                  LinearLayout.LayoutParams stp = mw(8);
+                  stp.height = dp(180);
+                  contentContainer.addView(textInput, stp);
+
+                  charCountText = makeText("Characters: 0 / " + MAX_TOTAL_CHARS, 10, Color.parseColor("#666666"),
+                          false, Gravity.END);
+                  charCountText.setPadding(0, dp(4), 0, dp(8));
+                  contentContainer.addView(charCountText);
+
+                  statusText = makeText("", 11, DEEP_ORANGE, false, Gravity.CENTER);
+                  statusText.setPadding(0, dp(8), 0, dp(8));
+                  contentContainer.addView(statusText);
+
+                  generateBtn = makeBtn("GENERATE AUDIO", BLUE);
+                  generateBtn.setTextSize(15);
+                  generateBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                  contentContainer.addView(generateBtn, mw(0));
+
+                  resultLayout = hbox();
+                  resultLayout.setVisibility(View.GONE);
+                  playBtn = makeSmallBtn("PLAY", GREEN);
+                  Button downloadBtn = makeSmallBtn("DOWNLOAD", ORANGE);
+                  resultLayout.addView(playBtn, wt(1, 0, 4));
+                  resultLayout.addView(downloadBtn, wt(1, 4, 0));
+                  contentContainer.addView(resultLayout, mw(8));
+
+                  LinearLayout bottom = hbox();
+                  Button apiBtn = makeSmallBtn("API KEYS", PURPLE);
+                  stopBtn = makeSmallBtn("STOP", RED);
+                  stopBtn.setEnabled(false);
+                  Button exitBtn = makeSmallBtn("EXIT", DARK);
+                  bottom.addView(apiBtn, wt(1, 0, 0));
+                  bottom.addView(stopBtn, wt(1, 4, 4));
+                  bottom.addView(exitBtn, wt(1, 0, 0));
+                  contentContainer.addView(bottom, mw(8));
+
+                  // Wire up
+                  setupSpinner(toneSpin, TONES, TONES, selectedTone, new java.util.function.Consumer<String>() {
+                      @Override public void accept(String v) { selectedTone = v; saveSettings(); }
+                  });
+                  setupSpinner(durSpin, DURATIONS, DURATIONS, DURATIONS[durationIndex],
+                          new java.util.function.Consumer<String>() {
+                              @Override public void accept(String v) {
+                                  for (int i = 0; i < DURATIONS.length; i++) {
+                                      if (DURATIONS[i].equals(v)) { durationIndex = i; break; }
+                                  }
+                                  saveSettings();
+                              }
+                          });
+
+                  customToneInput.addTextChangedListener(new TextWatcher() {
+                      @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void afterTextChanged(Editable e) { customTone = e.toString(); saveSettings(); }
+                  });
+
+                  textInput.addTextChangedListener(new TextWatcher() {
+                      @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void afterTextChanged(Editable e) {
+                          int count = e.length();
+                          charCountText.setText("Characters: " + count + " / " + MAX_TOTAL_CHARS);
+                          charCountText.setTextColor(count > MAX_TOTAL_CHARS ? RED : Color.parseColor("#666666"));
+                          generatedScript = e.toString();
                       }
+                  });
+
+                  createScriptBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          String topic = topicInput.getText().toString().trim();
+                          if (topic.isEmpty()) { toast("Please enter a topic first"); return; }
+                          if (getWorkingApiKey() == null) { toast("Please add API key first"); showApiSettings(); return; }
+                          generateScript(topic);
+                      }
+                  });
+
+                  playBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (generatedAudioPath == null) { toast("Generate audio first"); return; }
+                          if (mainPlayer == null) prepareMainPlayer(generatedAudioPath);
+                          toggleMainPlayPause();
+                      }
+                  });
+
+                  downloadBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (generatedAudioPath == null) { toast("No audio found"); return; }
+                          String base = generatedBaseName != null ? generatedBaseName : getDefaultFileName();
+                          saveToDownloads(new File(generatedAudioPath), base + ".wav", "Downloaded to Mobile Storage!");
+                      }
+                  });
+
+                  generateBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (isGenerating) return;
+                          String currentText = textInput.getText().toString();
+                          if (currentText.trim().isEmpty()) { toast("Please create or paste a script first!"); return; }
+                          if (getWorkingApiKey() == null) { toast("Please configure API Key first!"); showApiSettings(); return; }
+                          if (currentText.length() > MAX_TOTAL_CHARS) { toast("Text exceeds " + MAX_TOTAL_CHARS + " characters!"); return; }
+
+                          releaseMainPlayer();
+                          playBtn.setEnabled(false);
+                          playBtn.setText("PLAY");
+                          resultLayout.setVisibility(View.GONE);
+                          generateBtn.setEnabled(false);
+                          generateBtn.setText("GENERATING...");
+                          generateBtn.setBackgroundColor(GREY);
+                          stopBtn.setEnabled(true);
+                          generatedScript = currentText;
+                          saveSettings();
+                          generateFullAudio(currentText);
+                      }
+                  });
+
+                  stopBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (!isGenerating || cancellationRequested) return;
+                          cancellationRequested = true;
+                          HttpURLConnection c = activeConn;
+                          if (c != null) { try { c.disconnect(); } catch (Exception ignored) { } }
+                          statusText.setText("Stopping... saving partial audio...");
+                          stopBtn.setEnabled(false);
+                      }
+                  });
+
+                  apiBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { showApiSettings(); }
+                  });
+                  exitBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { finish(); }
                   });
               }
           }
           JAVA_SRC_EOF
-
 
       - name: Prepare signing key
         env:
@@ -2266,7 +2885,7 @@ jobs:
           if [ -n "$KEYSTORE_PASSWORD" ]; then
             KS_PASS="$KEYSTORE_PASSWORD"
           else
-            echo "::warning::Secret KEYSTORE_PASSWORD not set - using a built-in password. For better protection set it before the first build."
+            echo "::warning::Secret KEYSTORE_PASSWORD not set - using a built-in password. Set it before the first build."
             KS_PASS="gtts-key-$REPO_ID"
           fi
           export KS_PASS
@@ -2295,6 +2914,10 @@ jobs:
           FEEDBACK_URL: ${{ secrets.FEEDBACK_URL }}
           APP_REPO: ${{ github.repository }}
         run: |
+          echo "TG_BOT_TOKEN length: ${#TG_BOT_TOKEN}"
+          echo "TG_CHAT_ID length: ${#TG_CHAT_ID}"
+          echo "FEEDBACK_URL length: ${#FEEDBACK_URL}"
+          echo "APP_REPO: $APP_REPO"
           gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
 
       - name: Show error lines
@@ -2310,9 +2933,9 @@ jobs:
               f=$(echo "$line" | cut -d: -f1)
               n=$(echo "$line" | cut -d: -f2)
               m=$(echo "$line" | cut -d: -f4-)
-              echo "$(basename "$f") line $n:$m"
+              echo "$(basename "$f") line $n: $m"
               [ -f "$f" ] && echo "    >> $(sed -n "${n}p" "$f" | sed 's/^ *//')"
-              echo "::error::$(basename "$f") line $n:$m"
+              echo "::error::$(basename "$f") line $n: $m"
             done
             echo '```'
             echo ""
